@@ -158,12 +158,14 @@ export function normalizeAction(action: BrowserAction): string {
       // Index dominates if present; otherwise bucket by approximate
       // coordinate (round to nearest 16px tile).
       if (typeof action.index === "number") return `click:${action.index}`;
+      if (typeof action.axId === "number") return `click:ax${action.axId}`;
       if (typeof action.x === "number" && typeof action.y === "number") {
         return `click:xy:${Math.round(action.x / 16)},${Math.round(action.y / 16)}`;
       }
       return `click:?`;
     case "type":
       if (typeof action.index === "number") return `type:${action.index}:${truncate(action.text, 40)}`;
+      if (typeof action.axId === "number") return `type:ax${action.axId}:${truncate(action.text, 40)}`;
       return `type:?:${truncate(action.text, 40)}`;
     case "scroll":
       return `scroll:${action.direction}:${action.amount ?? "default"}${action.index != null ? `:${action.index}` : ""}`;
@@ -194,7 +196,13 @@ export function normalizeAction(action: BrowserAction): string {
     case "find_text":
       return `find_text:${truncate(action.text, 40)}`;
     case "evaluate":
-      return `evaluate:${truncate(action.code, 80)}`;
+      return `evaluate:${truncate(action.code, 80)}${action.frameUrl ? `:${action.frameUrl}` : ""}`;
+    case "cdp":
+      return `cdp:${action.method}:${truncate(JSON.stringify(action.params ?? {}), 80)}`;
+    case "dialog":
+      return `dialog:${action.accept}`;
+    case "checkpoint":
+      return `checkpoint:${action.name}`;
     case "dropdown_options":
       return `dropdown_options:${action.index}`;
     case "select_dropdown":

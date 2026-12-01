@@ -1,5 +1,37 @@
 # Changelog
 
+## [4.12.0] - 2026-12-01
+
+### Added
+- **In-page CAPTCHA solving on `BrowserAgent`.** When a reCAPTCHA or hCaptcha widget renders, the task planner pauses and Playwright clicks the checkbox (and image-grid tiles via the vision model) in the widget iframe. `solveCaptchas` defaults to true. Cloudflare walls are not solved this way. Events: `browser.captcha`, `browser.captcha_solved`, `browser.captcha_stuck`.
+- **JavaScript dialogs on `BrowserAgent`.** The planner is shown an open `alert` / `confirm` / `prompt` and answers it with the new `dialog` action. `dialogPolicy` is `"ask"` (default), `"accept"`, or `"dismiss"`.
+- **Downloads.** Files are saved under `downloadDir` (default `./browser-downloads`) and listed in `BrowserRunOutput.downloads` as `{ name, path, bytes }`.
+- **`blockIpAddresses`** refuses URLs whose host is an IPv4 or IPv6 literal.
+- **Accessibility snapshot.** `observation: "dom" | "ax" | "both"` adds controls from Chrome's accessibility tree. `click` and `type` accept `axId`; the Jev planner gets `click_ax_N` / `type_ax_N`.
+- **`evaluate` in frames and a `cdp` action.** `evaluate` takes `frameUrl` to run inside a matching frame, cross-origin included (still behind `allowEvaluate`). `allowCdp: true` enables `{ action: "cdp", method, params }`: one DevTools Protocol command, result cut at 8 KB.
+- **`keepAlive`, checkpoints, Chrome profiles.** `keepAlive: true` keeps the browser open between `run()` calls until `close()`. The `checkpoint` action writes JSON under `workspaceDir` and fills `BrowserRunOutput.checkpoint`, which is returned even when the run fails. `browserChannel: "chrome"` and `userDataDir` launch installed Chrome with a persistent profile.
+- **`webSearch`.** With `webSearch: { provider: "tavily" | "serpapi" }` the `search` action returns titles and URLs from the search API without opening a results page.
+- **`judge`.** `judge: true` asks the model for a post-run verdict in `BrowserRunOutput.judgement`. It does not change `success`.
+- **`driver: "patchright"`** on `BrowserAgent` drives the browser through [patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-nodejs), a Playwright build that hides more traces of automation. Install it separately.
+- **`stealth.screen`** sets `window.screen`. Stealth now reports a desktop-sized screen by default, not one the exact size of the viewport.
+- With `stealth.proxy`, WebRTC can no longer open connections around the proxy.
+
+### Changed
+- **Stealth no longer patches the page.** `stealth: true` used to inject a script that redefined `navigator.webdriver`, `plugins`, `languages`, `permissions.query`, `chrome.runtime` and the WebGL renderer. Detectors recognise those patches. Stealth now runs full Chromium in place of the headless shell, sets `navigator.webdriver` to `false` with a browser flag, and leaves the rest as the browser reports it.
+- **The user agent is the browser's own, with or without stealth.** It used to be picked at random from six strings (Chrome 130/131 on three platforms, and Safari), which disagreed with the browser's version, platform and client hints. In headless mode it is now the browser's real user agent with `HeadlessChrome` replaced by `Chrome`, and the client hints stay the browser's own. With a window nothing is overridden.
+- **`humanize` covers element clicks and typing rhythm.** Clicks by index, text and in CAPTCHA frames now move the pointer along a curve from its last position, land off-centre inside the element, and hold the button for 40–110 ms; before, only coordinate clicks moved the pointer, always starting from the middle of the viewport. Each key now waits its own time; before, one delay was drawn per string.
+- `allowedDomains` / `prohibitedDomains` are now also checked against the URL the tab is on before each step, after each action, and before the final screenshot. A click or redirect onto a blocked host is undone and the step fails. Before, only URLs passed to `navigate`, `search` and `new_tab` were checked.
+- `evaluate` results are masked by the `CredentialVault` before the planner sees them.
+
+### Fixed
+- The results of `evaluate`, `dropdown_options` and custom tools now reach the planner on the next step. The system prompt said they did; only `extract`, `search`, `find_elements` and `search_page` results were passed on.
+
+### Upgrade notes
+- Playwright used to dismiss JavaScript dialogs before anyone saw them. `BrowserAgent` now holds them open for the planner. Set `dialogPolicy: "dismiss"` to keep the old behaviour.
+- `stealth` no longer defaults to locale `en-US` and timezone `America/New_York`; it uses the machine's. Set `stealth.locale` and `stealth.timezone` if you relied on those, and set them to the proxy's location when you use one.
+- `stealth: true` with `headless: true` needs full Chromium (`npx playwright install chromium` installs it). Without it the agent warns and falls back to the headless shell.
+- `stealth.patchFingerprint` is ignored and deprecated.
+
 ## [4.11.0] - 2026-10-24
 
 ### Added

@@ -253,6 +253,12 @@ const result = await agent.run("Go to github.com and find the agentium repo");
 await agent.close();
 ```
 
+Widget CAPTCHAs (reCAPTCHA / hCaptcha) are solved in-page by default (`solveCaptchas: true`). The planner does not click the widget. Cloudflare walls are stealth/proxy only.
+
+`stealth: true` runs the full browser with a consistent identity and patches nothing from page script; `humanize: true` makes pointer and keyboard input look hand-made; `driver: "patchright"` and `cdpUrl` (for anti-detect browsers) go further. See [Looking like a browser someone is using](packages/browser/README.md#looking-like-a-browser-someone-is-using).
+
+The planner sees and answers JavaScript dialogs, downloads are returned in `result.downloads`, and `allowedDomains` is enforced on where the page actually ends up. Opt-in: an accessibility snapshot (`observation`), `keepAlive` sessions, a Chrome profile (`userDataDir`), a search API for the `search` action (`webSearch`), and a post-run `judge`. See the [browser README](packages/browser/README.md).
+
 ## Model Providers
 
 Provider SDKs are optional peer dependencies — install only what you use:

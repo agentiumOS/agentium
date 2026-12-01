@@ -17,6 +17,8 @@ export type BrowserAction =
       action: "click";
       /** Element index from the DOM snapshot. Preferred. */
       index?: number;
+      /** Control id from the accessibility snapshot (`observation: "ax" | "both"`). */
+      axId?: number;
       /** Fallback x coordinate (CSS pixels). */
       x?: number;
       /** Fallback y coordinate (CSS pixels). */
@@ -28,6 +30,8 @@ export type BrowserAction =
       action: "type";
       /** Element index from the DOM snapshot. Preferred. */
       index?: number;
+      /** Control id from the accessibility snapshot (`observation: "ax" | "both"`). */
+      axId?: number;
       text: string;
       /** Fallback x coordinate (CSS pixels). */
       x?: number;
@@ -64,7 +68,32 @@ export type BrowserAction =
   | { action: "screenshot" }
   | { action: "send_keys"; keys: string }
   | { action: "find_text"; text: string }
-  | { action: "evaluate"; code: string }
+  | {
+      action: "evaluate";
+      code: string;
+      /** Run in the frame whose URL contains this string, cross-origin frames included. */
+      frameUrl?: string;
+    }
+  | {
+      action: "cdp";
+      /** One Chrome DevTools Protocol command on the active tab, e.g. `"DOM.getDocument"`. */
+      method: string;
+      params?: Record<string, unknown>;
+    }
+  | {
+      action: "dialog";
+      /** Answer the open JavaScript dialog: OK (`true`) or Cancel (`false`). */
+      accept: boolean;
+      /** Text for a `prompt()` dialog. */
+      promptText?: string;
+    }
+  | {
+      action: "checkpoint";
+      /** File name under `workspaceDir`. `.json` is added when missing. */
+      name: string;
+      /** Any JSON value: the partial result so far. */
+      value: unknown;
+    }
   | { action: "dropdown_options"; index: number }
   | { action: "select_dropdown"; index: number; text: string }
   | { action: "upload_file"; index: number; path: string }
@@ -128,6 +157,53 @@ export interface DomScrollContext {
   totalInteractive: number;
   /** Count of interactive elements that exist on the page but aren't in the viewport. */
   hiddenInteractive: number;
+}
+
+/** One interactive control from Chrome's accessibility tree. */
+export interface AxElement {
+  /** 1-based id for this step. Used by `axId` on click / type. */
+  id: number;
+  role: string;
+  name: string;
+  disabled?: boolean;
+  checked?: "true" | "false" | "mixed";
+  expanded?: boolean;
+  /** CDP node handle the runtime clicks and focuses. */
+  backendNodeId: number;
+}
+
+/** Return value of `BrowserProvider.extractAx()`. */
+export interface AxSnapshot {
+  text: string;
+  elements: AxElement[];
+}
+
+/** A JavaScript `alert` / `confirm` / `prompt` the page opened. */
+export interface BrowserDialog {
+  type: string;
+  message: string;
+}
+
+/** A file the browser finished downloading during a run. */
+export interface BrowserDownload {
+  /** File name the site suggested. */
+  name: string;
+  /** Where it was saved. */
+  path: string;
+  bytes: number;
+}
+
+/** Post-run verdict from `judge: true`. Advisory: it does not change `success`. */
+export interface BrowserJudgement {
+  success: boolean;
+  failureReason: string | null;
+  description: string;
+  /** A page or tool result tried to instruct the agent. */
+  promptInjection: boolean;
+  /** The run met a CAPTCHA, bot check, access block, or rate limit. */
+  botOrCaptcha: boolean;
+  /** Up to 5 short lessons for the next run on these sites. */
+  gotchas: string[];
 }
 
 /** Combined return value of `BrowserProvider.extractDOM()`. */
@@ -267,9 +343,34 @@ export interface BrowserAgentConfig {
    */
   allowEvaluate?: boolean;
   /**
+   * Allow the `cdp` action: one raw Chrome DevTools Protocol command per
+   * step on the active tab, result capped at 8 KB. Default: false. CDP can
+   * read cookies and storage, so enable it only for tasks you trust.
+   */
+  allowCdp?: boolean;
+  /**
+   * What the planner sees of the page. Default: `"dom"`.
+   * - `"dom"`: the hit-tested DOM snapshot (`index`).
+   * - `"ax"`: controls from Chrome's accessibility tree (`axId`), whole page, no scrolling needed.
+   * - `"both"`: both lists.
+   */
+  observation?: "dom" | "ax" | "both";
+  /**
+   * JavaScript `alert` / `confirm` / `prompt` handling. Default: `"ask"`.
+   * - `"ask"`: the planner sees the dialog and answers it with the `dialog` action.
+   * - `"accept"` / `"dismiss"`: answered immediately; the planner is told what was shown.
+   * `beforeunload` prompts are always accepted so navigation cannot hang.
+   */
+  dialogPolicy?: "ask" | "accept" | "dismiss";
+  /** Where downloaded files are saved. Default: `./browser-downloads`. */
+  downloadDir?: string;
+  /** Where `checkpoint` actions write JSON. Default: `./browser-workspace`. */
+  workspaceDir?: string;
+  /**
    * Restrict navigation to specific domains. Wildcard patterns supported:
    * `"example.com"`, `"*.example.com"`, `"http*://example.com"`.
-   * When set, any `navigate` action to a non-matching URL throws.
+   * Checked on `navigate` and `search`, and again on the page URL after
+   * every action, so a click or redirect that leaves the list is undone.
    */
   allowedDomains?: string[];
   /**
@@ -278,6 +379,8 @@ export interface BrowserAgentConfig {
    * set a URL must be in `allowedDomains` AND not in `prohibitedDomains`.
    */
   prohibitedDomains?: string[];
+  /** Refuse URLs whose host is an IPv4 or IPv6 literal. Default: false. */
+  blockIpAddresses?: boolean;
   /**
    * Path to a Playwright storageState JSON file.
    * Restores cookies, localStorage, and sessionStorage from a previous session.
@@ -291,6 +394,36 @@ export interface BrowserAgentConfig {
    */
   cdpUrl?: string;
   /**
+   * `"chrome"` launches the installed Google Chrome instead of the bundled
+   * Chromium. Default: `"chromium"`.
+   */
+  browserChannel?: "chrome" | "chromium";
+  /**
+   * Profile directory kept between runs (cookies, logins, extensions).
+   * Chrome locks a profile that is already open, so pass a dedicated
+   * directory, not the one your own Chrome is using. Cannot be combined
+   * with `storageState`.
+   */
+  userDataDir?: string;
+  /**
+   * Leave the browser open after `run()`. The next `run()` continues on the
+   * same page; `startUrl` and `initialActions` from config apply to the
+   * first run only. Call `close()` when finished. Default: false.
+   */
+  keepAlive?: boolean;
+  /**
+   * Make the `search` action call a search API and return titles and URLs.
+   * The browser does not open a results page, so search engines cannot
+   * bot-block it. Key falls back to `TAVILY_API_KEY` / `SERPAPI_API_KEY`.
+   */
+  webSearch?: { provider: "tavily" | "serpapi"; apiKey?: string; maxResults?: number };
+  /**
+   * After the run, ask the model to judge the trace and final screenshot
+   * against the task. Fills `BrowserRunOutput.judgement`. One extra model
+   * call. Default: false.
+   */
+  judge?: boolean;
+  /**
    * Enable video recording of the browser session.
    * Pass `true` for default dir (`./browser-videos`) or `{ dir: "/path" }`.
    */
@@ -302,11 +435,34 @@ export interface BrowserAgentConfig {
    */
   credentials?: CredentialVault;
   /**
-   * Enable stealth mode to avoid bot detection.
-   * Pass `true` for sensible defaults or a `StealthConfig` object for fine control.
-   * Patches navigator.webdriver, plugins, permissions, WebGL, and more.
+   * Make the browser look like one a person is using. Runs full Chromium
+   * (or Chrome) and not the headless shell, reports `navigator.webdriver`
+   * as false and a desktop-sized screen, and applies the proxy, locale and
+   * timezone from a `StealthConfig`. Nothing is patched from page script.
+   * Pass `true` for defaults.
    */
   stealth?: boolean | StealthConfig;
+  /**
+   * The library that drives the browser. `"patchright"` is a patched
+   * Playwright build that hides more traces of automation; install it
+   * with `npm install patchright`. With it, the `evaluate` action still
+   * sees page variables, but page code cannot see the agent's own scripts.
+   * Default: `"playwright"`.
+   */
+  driver?: "playwright" | "patchright";
+  /**
+   * When a reCAPTCHA / hCaptcha widget renders, freeze the task planner and
+   * solve it in the page (checkbox + vision-model grid clicks). Default: true.
+   * Cloudflare walls are not solved this way.
+   */
+  solveCaptchas?: boolean;
+  /** How long the in-page solver may work. Default: 120_000. */
+  captchaTimeoutMs?: number;
+  /**
+   * After the solver times out: `fail` the run, or keep a headed window until
+   * the challenge disappears (`human`). Default: `fail`.
+   */
+  captchaFallback?: "fail" | "human";
   /**
    * Simulate human-like behavior — jittered clicks, variable typing speed,
    * mouse movement curves, random micro-pauses.
@@ -379,6 +535,12 @@ export interface BrowserRunOutput {
   videoPath?: string;
   /** Extracted content from every `extract` action, in chronological order. */
   extractedContent?: string[];
+  /** Files the browser finished downloading during this run. */
+  downloads?: BrowserDownload[];
+  /** Value of the last `checkpoint` action. Present even when the run failed or ran out of steps. */
+  checkpoint?: unknown;
+  /** Verdict from `judge: true`. */
+  judgement?: BrowserJudgement;
 }
 
 export interface BrowserStep {
@@ -422,16 +584,25 @@ export interface AgentOutput {
 
 export interface StealthConfig {
   /**
-   * Remove `navigator.webdriver` flag and patch common detection vectors
-   * (plugins, languages, permissions, WebGL, etc.). Default when stealth=true.
+   * @deprecated Ignored. Stealth no longer injects page scripts: detectors
+   * recognise the patches themselves.
    */
   patchFingerprint?: boolean;
-  /** Custom User-Agent string. A realistic one is used by default. */
+  /**
+   * Custom User-Agent string. Default: the browser's own, with "Headless"
+   * removed in headless mode. A custom value that names another browser or
+   * version will disagree with the client hints the browser sends.
+   */
   userAgent?: string;
-  /** Browser locale. Default: "en-US" */
+  /** Browser locale, e.g. `"de-DE"`. Default: the machine's. Set it to match the proxy's country. */
   locale?: string;
-  /** Timezone ID (IANA). Default: "America/New_York" */
+  /** Timezone ID (IANA). Default: the machine's. Set it to match the proxy's location. */
   timezone?: string;
+  /**
+   * `window.screen` size. Default: a common desktop screen the viewport
+   * fits on (1920×1080 for the default viewport).
+   */
+  screen?: { width: number; height: number };
   /** Fake geolocation */
   geolocation?: { latitude: number; longitude: number; accuracy?: number };
   /** Ignore HTTPS certificate errors. Default: false (secure). Only enable for local testing. */
@@ -443,18 +614,24 @@ export interface StealthConfig {
    * or stretched because the OS compositor downsamples a 2× surface.
    */
   deviceScaleFactor?: number;
-  /** HTTP/SOCKS proxy. Format: "http://user:pass@host:port" */
+  /**
+   * HTTP/SOCKS proxy. Format: "http://user:pass@host:port". With a proxy
+   * set, WebRTC is kept from opening connections that go around it.
+   */
   proxy?: { server: string; username?: string; password?: string };
 }
 
 export interface HumanizeConfig {
-  /** Per-character typing delay range in ms. Default: [40, 120] */
+  /** Delay range after each key, in ms. Every key draws its own. Default: [40, 120] */
   typingDelay?: [number, number];
-  /** Random pixel offset added to click coordinates. Default: 3 */
+  /** Random pixel offset added to coordinate clicks. Default: 3 */
   clickJitter?: number;
   /** Extra random pause between actions in ms range. Default: [200, 800] */
   actionDelay?: [number, number];
-  /** Simulate human-like mouse movement to target before clicking. Default: true */
+  /**
+   * Move the pointer along a curved path from where it last was to the
+   * click target, instead of jumping there. Default: true
+   */
   mouseMovement?: boolean;
 }
 

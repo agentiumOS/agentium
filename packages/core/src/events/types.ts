@@ -118,6 +118,9 @@ export type AgentEventMap = {
   "browser.step": { index: number; action: unknown; pageUrl: string; screenshot: Buffer };
   "browser.done": { result: string; success: boolean; steps: unknown[] };
   "browser.error": { error: Error };
+  "browser.captcha": { kind: string };
+  "browser.captcha_solved": { kind: string };
+  "browser.captcha_stuck": { kind: string };
 
   "tool.approval.request": {
     requestId: string;

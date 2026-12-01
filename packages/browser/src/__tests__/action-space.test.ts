@@ -114,6 +114,16 @@ describe("page URL helpers", () => {
     expect(isBlockedPageUrl("https://html.duckduckgo.com/html/?q=cats")).toBe(false);
     expect(isBotChallengeText("Unfortunately, bots use DuckDuckGo too.")).toBe(true);
     expect(isBotChallengeText("TypeScript: JavaScript With Syntax For Types.")).toBe(false);
+    expect(isBlockedPageUrl("https://www.google.com/sorry/index?continue=https://www.google.com/search")).toBe(true);
+  });
+
+  it("does not take an OAuth login link for a bot wall", () => {
+    // Every PKCE login link carries code_challenge in its query string.
+    const login =
+      "https://auth.example.com/as/authorization.oauth2?client_id=web&code_challenge=bqnLwZoSRD&code_challenge_method=S256";
+    expect(isBlockedPageUrl(login)).toBe(false);
+    expect(isBlockedPageUrl("https://example.com/login#captcha-help")).toBe(false);
+    expect(isBlockedPageUrl("https://example.com/challenge?id=1")).toBe(true);
   });
 
   it("skips chrome links like email us and keeps long result titles", () => {

@@ -18,6 +18,11 @@ describe("buildSystemPrompt", () => {
     expect(prompt).toContain("fail");
   });
 
+  it("tells the planner not to click captcha widgets", () => {
+    const prompt = buildSystemPrompt({ width: 1280, height: 720 });
+    expect(prompt).toContain("Do NOT click reCAPTCHA, hCaptcha, or Cloudflare challenge widgets");
+  });
+
   it("includes extra instructions when provided", () => {
     const prompt = buildSystemPrompt({ width: 1280, height: 720 }, "Focus on accessibility");
     expect(prompt).toContain("Focus on accessibility");
@@ -131,6 +136,44 @@ describe("buildSystemPrompt (new options)", () => {
     expect(on).toContain("### evaluate");
   });
 
+  it("always documents dialog and checkpoint", () => {
+    const prompt = buildSystemPrompt({ width: 1280, height: 720 });
+    expect(prompt).toContain('{ "action": "dialog", "accept": true }');
+    expect(prompt).toContain('"action": "checkpoint"');
+  });
+
+  it("documents frameUrl with evaluate, and cdp only when allowCdp is set", () => {
+    const off = buildSystemPrompt({ width: 1280, height: 720 });
+    expect(off).not.toContain("frameUrl");
+    expect(off).not.toContain("### cdp");
+    const on = buildSystemPrompt({ width: 1280, height: 720 }, undefined, undefined, {
+      allowEvaluate: true,
+      allowCdp: true,
+    });
+    expect(on).toContain('"frameUrl": "checkout.example.com"');
+    expect(on).toContain("### cdp");
+  });
+
+  it("documents axId only when the observation carries an accessibility snapshot", () => {
+    const dom = buildSystemPrompt({ width: 1280, height: 720 });
+    expect(dom).not.toContain("axId");
+    expect(dom).toContain("DOM snapshot");
+    const both = buildSystemPrompt({ width: 1280, height: 720 }, undefined, undefined, { observation: "both" });
+    expect(both).toContain('"axId": <id>');
+    expect(both).toContain("DOM snapshot");
+    const ax = buildSystemPrompt({ width: 1280, height: 720 }, undefined, undefined, { observation: "ax" });
+    expect(ax).toContain('"axId": <id>');
+    expect(ax).not.toContain('(the "DOM snapshot")');
+  });
+
+  it("describes search as an API lookup when webSearch is set", () => {
+    const serp = buildSystemPrompt({ width: 1280, height: 720 });
+    expect(serp).toContain("opens a search-engine results page");
+    const api = buildSystemPrompt({ width: 1280, height: 720 }, undefined, undefined, { webSearch: true });
+    expect(api).toContain("The page does not change");
+    expect(api).not.toContain("opens a search-engine results page");
+  });
+
   it("lists registered custom tools when provided", () => {
     const prompt = buildSystemPrompt({ width: 1280, height: 720 }, undefined, undefined, {
       tools: [
@@ -220,6 +263,78 @@ describe("buildUserMessage (v2.2 additions)", () => {
     });
     expect(msg).toContain("Step:** 3 of 30");
     expect(msg).toContain("27 remaining");
+  });
+
+  it("leads with an open dialog", () => {
+    const msg = buildUserMessage(
+      "task",
+      "https://x",
+      "",
+      0,
+      [],
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      [],
+      {
+        dialog: { type: "prompt", message: "Coupon code?" },
+      },
+    );
+    expect(msg.split("\n")[0]).toBe('**⚠ A dialog is open** (prompt): "Coupon code?"');
+  });
+
+  it("includes the accessibility snapshot and child frames when given", () => {
+    const msg = buildUserMessage(
+      "task",
+      "https://x",
+      "T",
+      0,
+      [],
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      [],
+      {
+        axSnapshot: '[ax1] button: "Pay"',
+        frames: ["https://pay.example/card"],
+      },
+    );
+    expect(msg).toContain("**Accessibility snapshot");
+    expect(msg).toContain('[ax1] button: "Pay"');
+    expect(msg).toContain("- https://pay.example/card");
+  });
+
+  it("says so when the accessibility snapshot is empty", () => {
+    const msg = buildUserMessage(
+      "task",
+      "https://x",
+      "T",
+      0,
+      [],
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      [],
+      {
+        axSnapshot: "",
+      },
+    );
+    expect(msg).toContain("**Accessibility snapshot:** no controls found");
+  });
+
+  it("summarizes the new actions", () => {
+    expect(summarizeAction({ action: "click", axId: 4, description: "Pay" })).toBe("Clicked [ax4]: Pay");
+    expect(summarizeAction({ action: "type", axId: 2, text: "{{email}}" })).toBe('Typed into [ax2]: "{{email}}"');
+    expect(summarizeAction({ action: "dialog", accept: false })).toBe("Dismissed the dialog");
+    expect(summarizeAction({ action: "cdp", method: "Page.reload" })).toBe("Sent CDP Page.reload");
+    expect(summarizeAction({ action: "checkpoint", name: "rows", value: [1] })).toBe('Saved checkpoint "rows"');
+    expect(summarizeAction({ action: "evaluate", code: "x", frameUrl: "pay." })).toBe('Evaluated JS in frame "pay."');
   });
 
   it("lists open tabs", () => {

@@ -1,5 +1,48 @@
-import { buildStealthContextOpts, buildStealthLaunchArgs, getStealthScript, pickUserAgent } from "./stealth.js";
-import type { DomElement, DomScrollContext, DomSnapshot, HumanizeConfig, PageInfo, StealthConfig } from "./types.js";
+import { existsSync } from "node:fs";
+import { mkdir, stat } from "node:fs/promises";
+import { basename, extname, join, resolve } from "node:path";
+import { formatAxSnapshot, parseAxTree, type RawAxNode } from "./ax.js";
+import { GRID_TILE_SELECTORS } from "./captcha.js";
+import {
+  type BrowserIdentity,
+  buildStealthContextOpts,
+  buildStealthLaunchArgs,
+  headedIdentity,
+  READ_IDENTITY,
+} from "./stealth.js";
+import type {
+  AxElement,
+  AxSnapshot,
+  BrowserDialog,
+  BrowserDownload,
+  DomElement,
+  DomScrollContext,
+  DomSnapshot,
+  HumanizeConfig,
+  PageInfo,
+  StealthConfig,
+} from "./types.js";
+
+/** Longest `cdp` result returned to the planner, in characters. */
+export const CDP_RESULT_LIMIT = 8192;
+
+/** How long the page must show no pending navigation or download before `takeDownloads` believes none is coming. */
+const DOWNLOAD_SETTLE_MS = 500;
+
+/** Never requested: the page that reads the browser's identity is answered locally. */
+const IDENTITY_URL = "https://identity.invalid/";
+
+/** Load the automation library. Patchright has Playwright's API and is installed separately. */
+async function loadDriver(driver: "playwright" | "patchright"): Promise<any> {
+  if (driver === "playwright") return import("playwright");
+  // A variable, so the type checker and bundler do not require the optional package.
+  const optional: string = driver;
+  try {
+    return await import(optional);
+  } catch {
+    throw new Error(`driver "${driver}" is not installed. Run: npm install ${driver}`);
+  }
+}
 
 /**
  * Playwright wrapper with stealth anti-detection, human-like behavior,
@@ -23,8 +66,31 @@ export class BrowserProvider {
    * (`clickByIndex`, `inputByIndex`, …) resolve their `index` against this.
    */
   private _lastDom: DomElement[] = [];
+  /** Most recent accessibility snapshot. `clickByAx` / `typeByAx` resolve ids against this. */
+  private _lastAx: AxElement[] = [];
   /** True if we connected over CDP (don't tear down the browser on close). */
   private _attached = false;
+  private _dialogPolicy: "ask" | "accept" | "dismiss" = "ask";
+  /** Dialogs still open, oldest first. The page is frozen until each is answered. */
+  private _dialogs: Array<BrowserDialog & { handle: any }> = [];
+  private _dialogWaiters = new Set<() => void>();
+  private _downloadDir = resolve("browser-downloads");
+  private _downloads: BrowserDownload[] = [];
+  private _downloadsInFlight = new Set<Promise<void>>();
+  private _downloadPaths = new Set<string>();
+  /** Navigation requests with no response yet. Any of them may turn out to be a download. */
+  private _navigations = new Set<unknown>();
+  /** The user agent and client hints pages are given in headless mode. Null: the browser's own are left alone. */
+  private _identity: BrowserIdentity | null = null;
+  /** Pages whose client hints have been set, so each is done once. */
+  private _identified = new WeakMap<object, Promise<void>>();
+  private _acceptLanguage?: string;
+  /** True when the driver runs `evaluate` code where page variables are out of sight. */
+  private _isolatesPageCode = false;
+  /** Where the pointer was left, so the next move starts from there. */
+  private _pointer: { x: number; y: number } | null = null;
+  /** Things that happened on their own (auto-answered dialog, finished download), for the planner. */
+  private _notices: string[] = [];
 
   constructor() {
     this._viewport = { width: 1280, height: 720 };
@@ -40,11 +106,24 @@ export class BrowserProvider {
     stealth?: boolean | StealthConfig;
     humanize?: boolean | HumanizeConfig;
     cdpUrl?: string;
+    dialogPolicy?: "ask" | "accept" | "dismiss";
+    downloadDir?: string;
+    browserChannel?: "chrome" | "chromium";
+    userDataDir?: string;
+    driver?: "playwright" | "patchright";
   }): Promise<void> {
-    const pw = await import("playwright");
-    const chromium = pw.chromium;
+    if (opts?.userDataDir && opts.storageState) {
+      throw new Error(
+        "userDataDir and storageState cannot be combined: the profile directory already holds the session.",
+      );
+    }
+    const chromium = (await loadDriver(opts?.driver ?? "playwright")).chromium;
+    // Patchright runs page code in a world of its own unless asked otherwise.
+    this._isolatesPageCode = opts?.driver === "patchright";
 
     this._viewport = opts?.viewport ?? { width: 1280, height: 720 };
+    this._dialogPolicy = opts?.dialogPolicy ?? "ask";
+    this._downloadDir = resolve(opts?.downloadDir ?? "browser-downloads");
 
     // ── Humanize defaults ──────────────────────────────────────────
     if (opts?.humanize) {
@@ -69,6 +148,7 @@ export class BrowserProvider {
       this.tabCounter = 0;
       this.activeTabId = "tab-0";
       this.pages.set("tab-0", this.page);
+      this.watchContext();
       return;
     }
 
@@ -105,20 +185,26 @@ export class BrowserProvider {
       args.push("--window-position=0,0");
     }
     if (args.length) launchOpts.args = args;
-
-    this.browser = await chromium.launch(launchOpts);
+    if (opts?.browserChannel === "chrome") {
+      launchOpts.channel = "chrome";
+    } else if (stealthEnabled && headless) {
+      // Headless by default runs the "headless shell", a different program
+      // from the browser: no `window.chrome`, no plugins, no WebGL, and its
+      // own brand in the client hints. Full Chromium without a window is the
+      // real browser, and `channel: "chromium"` is how Playwright selects it.
+      if (existsSync(chromium.executablePath())) {
+        launchOpts.channel = "chromium";
+      } else {
+        console.warn(
+          '[agentium/browser] stealth: full Chromium is not installed, so the headless shell is used and sites can tell. Run `npx playwright install chromium`, or set browserChannel: "chrome".',
+        );
+      }
+    }
 
     // ── Context options ────────────────────────────────────────────
-    let contextOpts: Record<string, unknown>;
-
-    if (stealthEnabled) {
-      contextOpts = buildStealthContextOpts(stealthCfg, this._viewport);
-    } else {
-      contextOpts = {
-        viewport: this._viewport,
-        userAgent: pickUserAgent(),
-      };
-    }
+    const contextOpts: Record<string, unknown> = stealthEnabled
+      ? buildStealthContextOpts(stealthCfg, this._viewport)
+      : { viewport: this._viewport };
 
     if (opts?.storageState) {
       contextOpts.storageState = opts.storageState;
@@ -130,17 +216,260 @@ export class BrowserProvider {
       this._videoDir = dir;
     }
 
-    this.context = await this.browser.newContext(contextOpts);
+    // A headless browser puts "HeadlessChrome" in its user agent. Ask this
+    // browser what it reports and use that with the word taken out, so the
+    // user agent still agrees with everything else the browser says.
+    const fixUserAgent = headless && !contextOpts.userAgent;
+    this._acceptLanguage = typeof contextOpts.locale === "string" ? contextOpts.locale : undefined;
 
-    // ── Inject stealth scripts into every page ────────────────────
-    if (stealthEnabled && stealthCfg.patchFingerprint !== false) {
-      await this.context.addInitScript(getStealthScript());
+    if (opts?.userDataDir) {
+      // A persistent context is browser and context in one, so its user
+      // agent must be known before it starts. A throwaway launch finds out.
+      if (fixUserAgent) {
+        const scout = await chromium.launch(launchOpts);
+        try {
+          this._identity = await this.learnIdentity(scout);
+        } finally {
+          await scout.close().catch(() => {});
+        }
+      }
+      if (this._identity) contextOpts.userAgent = this._identity.userAgent;
+      // The profile directory keeps cookies and logins between launches.
+      this.context = await chromium.launchPersistentContext(resolve(opts.userDataDir), {
+        ...launchOpts,
+        ...contextOpts,
+      });
+      this.browser = this.context.browser();
+    } else {
+      this.browser = await chromium.launch(launchOpts);
+      if (fixUserAgent) this._identity = await this.learnIdentity(this.browser);
+      if (this._identity) contextOpts.userAgent = this._identity.userAgent;
+      this.context = await this.browser.newContext(contextOpts);
     }
 
-    this.page = await this.context.newPage();
+    // A persistent context opens with one blank page already.
+    this.page = this.context.pages()[0] ?? (await this.context.newPage());
+    await this.identify(this.page);
     this.tabCounter = 0;
     this.activeTabId = "tab-0";
     this.pages.set("tab-0", this.page);
+    this.watchContext();
+  }
+
+  // ── Identity ─────────────────────────────────────────────────────────
+
+  /**
+   * Ask a browser for its user agent and client hints, from a context
+   * nothing has been overridden in. Returns null when the user agent needs
+   * no fixing or could not be read.
+   */
+  private async learnIdentity(browser: any): Promise<BrowserIdentity | null> {
+    let context: any;
+    try {
+      context = await browser.newContext();
+      const page = await context.newPage();
+      // Client hints exist only on secure pages, so answer an https URL from here. Nothing is sent.
+      await page.route(IDENTITY_URL, (route: any) => route.fulfill({ contentType: "text/html", body: "" }));
+      await page.goto(IDENTITY_URL);
+      return headedIdentity(await page.evaluate(READ_IDENTITY));
+    } catch (err) {
+      console.warn(
+        "[agentium/browser] Could not read the browser's user agent; it will say HeadlessChrome:",
+        err instanceof Error ? err.message.split("\n")[0] : err,
+      );
+      return null;
+    } finally {
+      await context?.close().catch(() => {});
+    }
+  }
+
+  /**
+   * Give a page the browser's own client hints back. Setting a user agent
+   * through Playwright makes it guess them from the string (always x86,
+   * a platform version copied out of the user agent), and the guess is
+   * wrong on most machines. Cross-site iframes keep Playwright's guess:
+   * they are separate targets this override does not reach.
+   */
+  private identify(page: any): Promise<void> {
+    let done = this._identified.get(page);
+    if (!done) {
+      done = this.overrideClientHints(page);
+      this._identified.set(page, done);
+    }
+    return done;
+  }
+
+  private async overrideClientHints(page: any): Promise<void> {
+    if (!this._identity?.metadata) return;
+    try {
+      // The session stays attached: Chrome drops the override when it detaches.
+      const session = await this.context.newCDPSession(page);
+      await session.send("Emulation.setUserAgentOverride", {
+        userAgent: this._identity.userAgent,
+        userAgentMetadata: this._identity.metadata,
+        // This command also carries Accept-Language; leaving it out would undo the locale.
+        ...(this._acceptLanguage ? { acceptLanguage: this._acceptLanguage } : {}),
+      });
+    } catch {
+      // The page closed first, or the browser has no such command. Playwright's guess stands.
+    }
+  }
+
+  // ── Dialogs & downloads ──────────────────────────────────────────────
+
+  /**
+   * Listen for JavaScript dialogs and downloads on every page of the
+   * context. Without a dialog listener Playwright dismisses dialogs before
+   * anyone sees them; with one, the page stays frozen until it is answered.
+   */
+  private watchContext(): void {
+    this.context.on("dialog", (dialog: any) => this.onDialog(dialog));
+    for (const page of this.context.pages()) this.watchDownloads(page);
+    this.context.on("page", (page: any) => {
+      this.watchDownloads(page);
+      void this.identify(page);
+    });
+    // The browser decides "download or page?" when the response headers
+    // arrive, so a navigation is tracked from the request until then.
+    this.context.on("request", (request: any) => {
+      if (request.isNavigationRequest()) this._navigations.add(request);
+    });
+    this.context.on("response", (response: any) => this._navigations.delete(response.request()));
+    this.context.on("requestfailed", (request: any) => this._navigations.delete(request));
+    this.context.on("requestfinished", (request: any) => this._navigations.delete(request));
+  }
+
+  private watchDownloads(page: any): void {
+    page.on("download", (download: any) => this.onDownload(download));
+  }
+
+  private onDialog(dialog: any): void {
+    const type = String(dialog.type());
+    const message = String(dialog.message()).slice(0, 500);
+    // "Leave site?" prompts would hang every navigation away from the page.
+    if (type === "beforeunload") {
+      void dialog.accept().catch(() => {});
+      return;
+    }
+    if (this._dialogPolicy === "ask") {
+      this._dialogs.push({ type, message, handle: dialog });
+      for (const wake of this._dialogWaiters) wake();
+      return;
+    }
+    const accept = this._dialogPolicy === "accept";
+    void (accept ? dialog.accept() : dialog.dismiss()).catch(() => {});
+    this._notices.push(`A ${type} dialog said "${message}" and was ${accept ? "accepted" : "dismissed"} automatically`);
+  }
+
+  /** The oldest dialog still waiting for an answer, if any. */
+  pendingDialog(): BrowserDialog | null {
+    const first = this._dialogs[0];
+    return first ? { type: first.type, message: first.message } : null;
+  }
+
+  /** Answer the oldest open dialog. Returns it, or null when none is open. */
+  async answerDialog(accept: boolean, promptText?: string): Promise<BrowserDialog | null> {
+    const first = this._dialogs.shift();
+    if (!first) return null;
+    try {
+      if (accept) await first.handle.accept(promptText);
+      else await first.handle.dismiss();
+    } catch {
+      // The page closed or navigated; the dialog went with it.
+    }
+    return { type: first.type, message: first.message };
+  }
+
+  /** Dismiss every open dialog so the page can be read again. */
+  async dismissDialogs(): Promise<void> {
+    while (this._dialogs.length > 0) await this.answerDialog(false);
+  }
+
+  /**
+   * Wait for `work`, but stop waiting the moment a dialog needs an answer.
+   * A dialog freezes the page, so the click or navigation that opened it
+   * cannot finish first. `settled` resolves once `work` does finish; await
+   * it after answering the dialog.
+   */
+  async untilDialog<T>(work: Promise<T>): Promise<{ value: T } | { dialog: BrowserDialog; settled: Promise<void> }> {
+    let wake: () => void = () => {};
+    const opened = new Promise<void>((done) => {
+      wake = done;
+    });
+    this._dialogWaiters.add(wake);
+    if (this._dialogs.length > 0) wake();
+    try {
+      const winner = await Promise.race([work.then((value) => ({ value })), opened.then(() => null)]);
+      if (winner) return winner;
+      const dialog = this.pendingDialog();
+      // Answered already, so nothing is frozen: wait for the work after all.
+      if (!dialog) return { value: await work };
+      const settled = work.then(
+        () => {},
+        () => {},
+      );
+      return { dialog, settled };
+    } finally {
+      this._dialogWaiters.delete(wake);
+    }
+  }
+
+  private onDownload(download: any): void {
+    const work: Promise<void> = this.saveDownload(download).finally(() => this._downloadsInFlight.delete(work));
+    this._downloadsInFlight.add(work);
+  }
+
+  private async saveDownload(download: any): Promise<void> {
+    try {
+      // basename: the site picks this name, so it must not be able to climb out of the folder.
+      const name = basename(String(download.suggestedFilename() || "download"));
+      await mkdir(this._downloadDir, { recursive: true });
+      const path = this.freeDownloadPath(name);
+      await download.saveAs(path);
+      const bytes = (await stat(path)).size;
+      this._downloads.push({ name, path, bytes });
+      this._notices.push(`Downloaded "${name}" (${bytes} bytes) to ${path}`);
+    } catch (err) {
+      this._notices.push(`A download failed: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`);
+    }
+  }
+
+  /** `report.pdf`, or `report (1).pdf` when that name is taken. */
+  private freeDownloadPath(name: string): string {
+    const ext = extname(name);
+    const stem = name.slice(0, name.length - ext.length);
+    let path = join(this._downloadDir, name);
+    for (let n = 1; this._downloadPaths.has(path) || existsSync(path); n++) {
+      path = join(this._downloadDir, `${stem} (${n})${ext}`);
+    }
+    this._downloadPaths.add(path);
+    return path;
+  }
+
+  /**
+   * Hand over the files downloaded since the last call. Waits up to
+   * `waitMs` for downloads still in flight; slower ones are reported by the
+   * next call.
+   *
+   * A click returns before the browser announces the download it started,
+   * so "nothing in flight" right after an action proves nothing. This
+   * returns once no navigation is waiting for its response and no download
+   * is being saved, and that has held for `settleMs`.
+   */
+  async takeDownloads(waitMs = 30_000, settleMs = DOWNLOAD_SETTLE_MS): Promise<BrowserDownload[]> {
+    const deadline = Date.now() + waitMs;
+    let quietSince = Date.now();
+    while (Date.now() < deadline) {
+      if (this._navigations.size > 0 || this._downloadsInFlight.size > 0) quietSince = Date.now();
+      else if (Date.now() - quietSince >= settleMs) break;
+      await this.sleep(20);
+    }
+    return this._downloads.splice(0);
+  }
+
+  /** Hand over the notices queued since the last call. */
+  takeNotices(): string[] {
+    return this._notices.splice(0);
   }
 
   // ── Cookie / Auth Persistence ────────────────────────────────────────
@@ -166,6 +495,28 @@ export class BrowserProvider {
     await this.page.goBack({ waitUntil: "domcontentloaded", timeout: 15_000 });
   }
 
+  /** URL of the active tab. Never touches the page, so it works while a dialog is open. */
+  currentUrl(): string {
+    return this.page ? String(this.page.url()) : "";
+  }
+
+  /** Leave the current page for an empty one. */
+  async blank(): Promise<void> {
+    this.ensurePage();
+    await this.page.goto("about:blank");
+  }
+
+  /** URLs of the active tab's child frames, for `evaluate` with `frameUrl`. */
+  listFrames(max = 10): string[] {
+    if (!this.page) return [];
+    const urls = new Set<string>();
+    for (const frame of (this.page.frames() as any[]).slice(1)) {
+      const url = String(frame.url());
+      if (url && url !== "about:blank") urls.add(url);
+    }
+    return [...urls].slice(0, max);
+  }
+
   // ── Screenshot ───────────────────────────────────────────────────────
 
   async screenshot(): Promise<Buffer> {
@@ -179,6 +530,87 @@ export class BrowserProvider {
       fullPage: false,
       scale: "css",
     });
+  }
+
+  async captchaSignals(): Promise<{ url: string; text: string; frameUrls: string[] }> {
+    this.ensurePage();
+    const url: string = this.page.url();
+    let text = "";
+    try {
+      text = await this.visibleText(2000);
+    } catch {
+      text = "";
+    }
+    const frameUrls: string[] = [];
+    try {
+      for (const frame of this.page.frames() as Array<{ url?: () => string }>) {
+        const frameUrl = typeof frame.url === "function" ? frame.url() : "";
+        if (frameUrl) frameUrls.push(frameUrl);
+      }
+    } catch {
+      /* ignore */
+    }
+    return { url, text, frameUrls };
+  }
+
+  async clickInFrame(urlMatch: RegExp, selector: string): Promise<boolean> {
+    this.ensurePage();
+    for (const frame of this.matchingFrames(urlMatch)) {
+      try {
+        const loc = frame.locator(selector).first();
+        if ((await loc.count()) === 0) continue;
+        await this.clickLocator(loc, 3_000);
+        return true;
+      } catch {
+        /* frame not ready */
+      }
+    }
+    return false;
+  }
+
+  async clickFrameGridCell(urlMatch: RegExp, index: number): Promise<boolean> {
+    this.ensurePage();
+    for (const frame of this.matchingFrames(urlMatch)) {
+      for (const selector of GRID_TILE_SELECTORS) {
+        try {
+          const loc = frame.locator(selector);
+          const count = await loc.count();
+          if (index >= 0 && index < count) {
+            await this.clickLocator(loc.nth(index), 3_000);
+            return true;
+          }
+        } catch {
+          /* tile not ready */
+        }
+      }
+    }
+    return false;
+  }
+
+  async screenshotFrame(urlMatch: RegExp): Promise<Buffer | null> {
+    this.ensurePage();
+    for (const frame of this.matchingFrames(urlMatch)) {
+      try {
+        const buf = await frame.locator("body").screenshot({ type: "png", timeout: 5_000 });
+        if (buf && Buffer.isBuffer(buf) ? buf.length > 0 : Buffer.from(buf).length > 0) {
+          return Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+        }
+      } catch {
+        /* frame not screenshotable */
+      }
+    }
+    return null;
+  }
+
+  private matchingFrames(urlMatch: RegExp): any[] {
+    const frames = (this.page.frames() as any[]).filter((frame) => {
+      try {
+        return urlMatch.test(frame.url());
+      } catch {
+        return false;
+      }
+    });
+    return frames.sort((a, b) => scoreCaptchaFrame(b.url()) - scoreCaptchaFrame(a.url()));
   }
 
   /** Viewport size in CSS pixels (matches screenshot dimensions). */
@@ -203,15 +635,62 @@ export class BrowserProvider {
       await this.humanMouseMove(fx, fy);
     }
 
-    await this.page.mouse.click(fx, fy);
+    if (this._humanize) await this.page.mouse.click(fx, fy, { delay: this.pressTime() });
+    else await this.page.mouse.click(fx, fy);
+    this._pointer = { x: fx, y: fy };
     await this.humanPause();
   }
 
   async type(text: string): Promise<void> {
     this.ensurePage();
-    const delay = this._humanize ? this.randInt(this._humanize.typingDelay[0], this._humanize.typingDelay[1]) : 30;
-    await this.page.keyboard.type(text, { delay });
+    await this.typeText(text);
     await this.humanPause();
+  }
+
+  /**
+   * Type into whatever has focus. With humanize on, every key waits its
+   * own time: one delay for the whole string is a rhythm no person has.
+   */
+  private async typeText(text: string): Promise<void> {
+    if (!this._humanize) {
+      await this.page.keyboard.type(text, { delay: 30 });
+      return;
+    }
+    const [min, max] = this._humanize.typingDelay;
+    for (const char of text) {
+      await this.page.keyboard.type(char);
+      // Now and then a longer gap, as between words or while finding a key.
+      await this.sleep(Math.random() < 0.08 ? this.randInt(max, max * 3) : this.randInt(min, max));
+    }
+  }
+
+  /**
+   * Click a locator. With humanize on, the pointer travels to a point
+   * inside the element and the button is held for a moment; Playwright on
+   * its own jumps to the exact centre and releases in the same instant.
+   */
+  private async clickLocator(loc: any, timeout: number): Promise<void> {
+    if (!this._humanize) {
+      await loc.click({ timeout });
+      return;
+    }
+    await loc.scrollIntoViewIfNeeded({ timeout: 1500 }).catch(() => {});
+    const box = await loc.boundingBox({ timeout }).catch(() => null);
+    if (!box) {
+      await loc.click({ timeout, delay: this.pressTime() });
+      return;
+    }
+    // Somewhere in the middle of the element, not dead centre.
+    const position = { x: box.width * (0.3 + Math.random() * 0.4), y: box.height * (0.3 + Math.random() * 0.4) };
+    const target = { x: box.x + position.x, y: box.y + position.y };
+    if (this._humanize.mouseMovement) await this.humanMouseMove(target.x, target.y);
+    await loc.click({ timeout, position, delay: this.pressTime() });
+    this._pointer = target;
+  }
+
+  /** How long a mouse button stays down, in ms. */
+  private pressTime(): number {
+    return this.randInt(40, 110);
   }
 
   async clickAndType(x: number, y: number, text: string): Promise<void> {
@@ -287,7 +766,7 @@ export class BrowserProvider {
     if (!loc) return false;
     try {
       await loc.scrollIntoViewIfNeeded({ timeout: 1500 }).catch(() => {});
-      await loc.click({ timeout: opts?.timeout ?? 5000 });
+      await this.clickLocator(loc, opts?.timeout ?? 5000);
       await this.humanPause();
       return true;
     } catch {
@@ -313,12 +792,15 @@ export class BrowserProvider {
       if (opts?.clear !== false) {
         await loc.fill("", { timeout });
       }
-      // Use a humanised per-character type rather than `fill` so input
-      // event listeners that depend on keystroke timing (autocomplete,
-      // validation) still trigger.
-      const delay = this._humanize ? this.randInt(this._humanize.typingDelay[0], this._humanize.typingDelay[1]) : 30;
-      await loc.click({ timeout });
-      await loc.pressSequentially(text, { delay });
+      // Type key by key rather than `fill` so input event listeners that
+      // depend on keystrokes (autocomplete, validation) still trigger.
+      await this.clickLocator(loc, timeout);
+      if (this._humanize) {
+        await loc.focus({ timeout });
+        await this.typeText(text);
+      } else {
+        await loc.pressSequentially(text, { delay: 30 });
+      }
       if (opts?.submit) {
         await this.page.keyboard.press("Enter");
       }
@@ -370,7 +852,7 @@ export class BrowserProvider {
     const timeout = opts?.timeout ?? 3000;
     try {
       const locator = this.page.locator(`text=${keyword}`).first();
-      await locator.click({ timeout });
+      await this.clickLocator(locator, timeout);
       await this.humanPause();
       return true;
     } catch {
@@ -450,14 +932,30 @@ export class BrowserProvider {
    *
    * The code is wrapped in `(async () => { ... })()` and the return value
    * is coerced to a string for the model.
+   *
+   * With `frameUrl`, the code runs in the first frame whose URL contains
+   * that string. Playwright reaches cross-origin frames, which page script
+   * in the main frame cannot.
    */
-  async evaluate(code: string): Promise<string> {
+  async evaluate(code: string, frameUrl?: string): Promise<string> {
     this.ensurePage();
+    let target = this.page;
+    if (frameUrl) {
+      target = (this.page.frames() as any[]).find((frame) => String(frame.url()).includes(frameUrl));
+      if (!target) {
+        const known = this.listFrames().join(", ") || "none";
+        throw new Error(`evaluate failed: no frame URL contains "${frameUrl}". Frames on this page: ${known}`);
+      }
+    }
     try {
-      const result = await this.page.evaluate(
-        // eslint-disable-next-line @typescript-eslint/no-implied-eval
-        new Function(`return (async () => { ${code} })()`) as any,
-      );
+      // eslint-disable-next-line @typescript-eslint/no-implied-eval
+      const fn = new Function(`return (async () => { ${code} })()`) as any;
+      // This code is written against the page, so it must run where the
+      // page's own variables are. Patchright does that only when its fourth
+      // argument, `isolatedContext`, is false.
+      const result = this._isolatesPageCode
+        ? await target.evaluate(fn, undefined, undefined, false)
+        : await target.evaluate(fn);
       if (result === undefined) return "undefined";
       if (result === null) return "null";
       if (typeof result === "string") return result;
@@ -469,6 +967,129 @@ export class BrowserProvider {
     } catch (e: any) {
       throw new Error(`evaluate failed: ${e?.message ?? e}`);
     }
+  }
+
+  // ── Chrome DevTools Protocol ─────────────────────────────────────────
+
+  /** Open a CDP session on the active tab for one piece of work, then detach. */
+  private async withCdp<T>(work: (session: any) => Promise<T>): Promise<T> {
+    this.ensurePage();
+    const session = await this.context.newCDPSession(this.page);
+    try {
+      return await work(session);
+    } finally {
+      await session.detach().catch(() => {});
+    }
+  }
+
+  /**
+   * Send one CDP command to the active tab and return the result as JSON,
+   * cut at `CDP_RESULT_LIMIT`. The caller gates this behind `allowCdp`.
+   */
+  async cdp(method: string, params?: Record<string, unknown>): Promise<string> {
+    if (!/^[A-Za-z]+\.[A-Za-z]+$/.test(method)) {
+      throw new Error(`cdp failed: "${method}" is not a Domain.method name`);
+    }
+    let result: unknown;
+    try {
+      result = await this.withCdp((session) => session.send(method, params ?? {}));
+    } catch (e: any) {
+      throw new Error(`cdp ${method} failed: ${String(e?.message ?? e).split("\n")[0]}`);
+    }
+    const json = JSON.stringify(result ?? {});
+    if (json.length <= CDP_RESULT_LIMIT) return json;
+    return `${json.slice(0, CDP_RESULT_LIMIT)}…[cut: ${json.length} characters in full. Ask for less.]`;
+  }
+
+  // ── Accessibility snapshot ───────────────────────────────────────────
+
+  /**
+   * Snapshot the interactive controls of the active tab from Chrome's
+   * accessibility tree. Covers the whole main document, not only the
+   * viewport, and uses the names a screen reader would announce. Child
+   * frames are not included.
+   */
+  async extractAx(opts?: { maxElements?: number }): Promise<AxSnapshot> {
+    const { nodes } = await this.withCdp<{ nodes?: RawAxNode[] }>((session) =>
+      session.send("Accessibility.getFullAXTree"),
+    );
+    const { elements, omitted } = parseAxTree(nodes ?? [], opts?.maxElements ?? 200);
+    this._lastAx = elements;
+    return { text: formatAxSnapshot(elements, omitted), elements };
+  }
+
+  /** Most recent accessibility snapshot. */
+  get lastAx(): AxElement[] {
+    return this._lastAx;
+  }
+
+  /** Scroll an accessibility control into view and return its centre in viewport pixels. */
+  private async axCenter(session: any, backendNodeId: number): Promise<{ x: number; y: number } | null> {
+    await session.send("DOM.scrollIntoViewIfNeeded", { backendNodeId }).catch(() => {});
+    const { quads } = await session.send("DOM.getContentQuads", { backendNodeId });
+    const quad: number[] | undefined = quads?.[0];
+    if (!quad || quad.length < 8) return null;
+    return {
+      x: (quad[0] + quad[2] + quad[4] + quad[6]) / 4,
+      y: (quad[1] + quad[3] + quad[5] + quad[7]) / 4,
+    };
+  }
+
+  /**
+   * Click a control by its accessibility-snapshot id. Returns false when
+   * the id is unknown or the control is gone or has no box on screen.
+   */
+  async clickByAx(id: number): Promise<boolean> {
+    this.ensurePage();
+    const target = this._lastAx.find((e) => e.id === id);
+    if (!target) return false;
+    let point: { x: number; y: number } | null;
+    try {
+      point = await this.withCdp((session) => this.axCenter(session, target.backendNodeId));
+    } catch {
+      return false;
+    }
+    if (!point) return false;
+    await this.click(point.x, point.y);
+    return true;
+  }
+
+  /**
+   * Click a text control by its accessibility-snapshot id, optionally
+   * clear it, and type. Returns false under the same conditions as
+   * `clickByAx`.
+   */
+  async typeByAx(id: number, text: string, opts?: { clear?: boolean; submit?: boolean }): Promise<boolean> {
+    this.ensurePage();
+    const target = this._lastAx.find((e) => e.id === id);
+    if (!target) return false;
+    const { backendNodeId } = target;
+    let point: { x: number; y: number } | null;
+    try {
+      point = await this.withCdp((session) => this.axCenter(session, backendNodeId));
+    } catch {
+      return false;
+    }
+    if (!point) return false;
+    await this.click(point.x, point.y);
+    if (opts?.clear !== false) {
+      // Select what is there, then delete it with a real key press so
+      // framework-controlled inputs see the change.
+      await this.withCdp(async (session) => {
+        const { object } = await session.send("DOM.resolveNode", { backendNodeId });
+        await session.send("Runtime.callFunctionOn", {
+          objectId: object.objectId,
+          functionDeclaration: `function () {
+            if (typeof this.select === "function") this.select();
+            else if (this.isContentEditable) getSelection().selectAllChildren(this);
+          }`,
+        });
+      });
+      await this.page.keyboard.press("Backspace");
+    }
+    await this.type(text);
+    if (opts?.submit) await this.page.keyboard.press("Enter");
+    return true;
   }
 
   // ── Page text (for `extract`) ────────────────────────────────────────
@@ -854,6 +1475,7 @@ export class BrowserProvider {
   async newTab(url?: string): Promise<string> {
     this.ensureContext();
     const newPage = await this.context.newPage();
+    await this.identify(newPage);
     this.tabCounter++;
     const tabId = `tab-${this.tabCounter}`;
     this.pages.set(tabId, newPage);
@@ -1004,6 +1626,7 @@ export class BrowserProvider {
   // ── Cleanup ──────────────────────────────────────────────────────────
 
   async close(): Promise<void> {
+    await this.dismissDialogs();
     try {
       if (this.context && !this._attached) await this.context.close();
     } catch (err) {
@@ -1027,6 +1650,15 @@ export class BrowserProvider {
     this.browser = null;
     this.pages.clear();
     this._lastDom = [];
+    this._lastAx = [];
+    this._attached = false;
+    this._downloads = [];
+    this._downloadPaths.clear();
+    this._navigations.clear();
+    this._notices = [];
+    this._identity = null;
+    this._identified = new WeakMap();
+    this._pointer = null;
   }
 
   // ── Private: Humanize helpers ────────────────────────────────────────
@@ -1052,23 +1684,37 @@ export class BrowserProvider {
   }
 
   /**
-   * Simulate human mouse movement using smoothstep interpolation.
+   * Move the pointer to the target the way a hand does: from where it was
+   * left, along a slight arc, slow at both ends and fast in the middle.
    */
   private async humanMouseMove(targetX: number, targetY: number): Promise<void> {
-    const steps = this.randInt(5, 12);
-    const startX = this._viewport.width / 2;
-    const startY = this._viewport.height / 2;
+    // The first move of a session has to come from somewhere; any point will do.
+    const from = this._pointer ?? {
+      x: this.randInt(0, this._viewport.width - 1),
+      y: this.randInt(0, this._viewport.height - 1),
+    };
+    const dx = targetX - from.x;
+    const dy = targetY - from.y;
+    const distance = Math.hypot(dx, dy);
+    // Longer moves take more steps, within limits.
+    const steps = Math.max(4, Math.min(30, Math.round(distance / 25))) + this.randInt(0, 3);
+    // Bend the path sideways by up to 15% of its length (a quadratic Bézier curve).
+    const bend = (Math.random() * 0.3 - 0.15) * distance;
+    const controlX = from.x + dx / 2 + (distance ? (-dy / distance) * bend : 0);
+    const controlY = from.y + dy / 2 + (distance ? (dx / distance) * bend : 0);
 
-    for (let i = 1; i <= steps; i++) {
+    for (let i = 1; i < steps; i++) {
       const t = i / steps;
       const ease = t * t * (3 - 2 * t); // smoothstep
-      const cx = startX + (targetX - startX) * ease + this.randInt(-2, 2);
-      const cy = startY + (targetY - startY) * ease + this.randInt(-2, 2);
-      await this.page.mouse.move(cx, cy);
-      await this.sleep(this.randInt(5, 20));
+      const rest = 1 - ease;
+      const x = rest * rest * from.x + 2 * rest * ease * controlX + ease * ease * targetX;
+      const y = rest * rest * from.y + 2 * rest * ease * controlY + ease * ease * targetY;
+      await this.page.mouse.move(x + this.randInt(-1, 1), y + this.randInt(-1, 1));
+      await this.sleep(this.randInt(4, 14));
     }
 
     await this.page.mouse.move(targetX, targetY);
+    this._pointer = { x: targetX, y: targetY };
   }
 
   /** Small random pause after an interaction. */
@@ -1084,13 +1730,29 @@ export class BrowserProvider {
 
   private ensurePage(): void {
     if (!this.page) throw new Error("Browser not launched. Call launch() first.");
+    this.ensureNoDialog();
   }
 
   private ensureContext(): void {
     if (!this.context) throw new Error("Browser not launched. Call launch() first.");
+    this.ensureNoDialog();
+  }
+
+  /** An open dialog freezes the page: fail now, not after a stalled timeout. */
+  private ensureNoDialog(): void {
+    const open = this._dialogs[0];
+    if (open) {
+      throw new Error(`A ${open.type} dialog is open ("${open.message}"). Answer it with the dialog action first.`);
+    }
   }
 
   private sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
+}
+
+function scoreCaptchaFrame(url: string): number {
+  if (/bframe|challenge|hcaptcha\.com\/captcha/i.test(url)) return 2;
+  if (/recaptcha|hcaptcha|turnstile/i.test(url)) return 1;
+  return 0;
 }

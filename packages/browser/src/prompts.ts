@@ -1,6 +1,6 @@
 import type { ToolDef } from "@agentium/core";
 import type { TabInfo } from "./action-space.js";
-import type { DomScrollContext } from "./types.js";
+import type { BrowserDialog, DomScrollContext } from "./types.js";
 
 export function buildSystemPrompt(
   viewport: { width: number; height: number },
@@ -10,6 +10,11 @@ export function buildSystemPrompt(
     overrideSystemMessage?: string;
     maxActionsPerStep?: number;
     allowEvaluate?: boolean;
+    allowCdp?: boolean;
+    /** Which control lists the observation carries. Default: `"dom"`. */
+    observation?: "dom" | "ax" | "both";
+    /** `search` returns API results and does not open a results page. */
+    webSearch?: boolean;
     tools?: ToolDef[];
     useVision?: boolean | "auto";
     useDOM?: boolean;
@@ -18,6 +23,7 @@ export function buildSystemPrompt(
 ): string {
   const maxActions = options?.maxActionsPerStep ?? 3;
   const allowEvaluate = !!options?.allowEvaluate;
+  const observation = options?.observation ?? "dom";
   const tools = options?.tools ?? [];
   const useVision = options?.useVision ?? "auto";
   const useThinking = options?.useThinking ?? true;
@@ -39,8 +45,19 @@ export function buildSystemPrompt(
     ``,
     `## What you receive each step`,
     `- The current URL and page title`,
-    `- A numbered list of interactive elements visible in the viewport (the "DOM snapshot"). Each entry looks like \`[idx] [cx,cy] role(type): "label"\` where \`idx\` is a stable per-step index, \`cx,cy\` are the CSS-pixel center coordinates, and \`label\` is the visible text / aria-label / placeholder. **Use the index to act on elements** — it is the most reliable handle.`,
   );
+
+  if (observation !== "ax") {
+    lines.push(
+      `- A numbered list of interactive elements visible in the viewport (the "DOM snapshot"). Each entry looks like \`[idx] [cx,cy] role(type): "label"\` where \`idx\` is a stable per-step index, \`cx,cy\` are the CSS-pixel center coordinates, and \`label\` is the visible text / aria-label / placeholder. **Use the index to act on elements** — it is the most reliable handle.`,
+    );
+  }
+
+  if (observation !== "dom") {
+    lines.push(
+      `- A numbered list of controls from the browser's accessibility tree (the "accessibility snapshot"). Each entry looks like \`[ax<id>] role: "name" (state)\`. It covers the whole page, including controls outside the viewport, and uses the names a screen reader announces. Act on an entry with \`"axId": <id>\`.`,
+    );
+  }
 
   if (useVision !== false) {
     lines.push(
@@ -67,6 +84,18 @@ export function buildSystemPrompt(
     `Type into the element at \`index\`. The field is cleared first by default. Set \`"submit": true\` to press Enter after typing (e.g. submit a search).`,
     `\`{ "action": "type", "index": <n>, "text": "<text>", "clear": true, "submit": false }\``,
     `Fallback: \`{ "action": "type", "text": "<text>", "x": <n>, "y": <n> }\` clicks the coordinates first, then types.`,
+  );
+
+  if (observation !== "dom") {
+    lines.push(
+      ``,
+      `### click / type — by accessibility id`,
+      `Use the id from the accessibility snapshot in place of \`index\`. The runtime scrolls the control into view first, so no \`scroll\` is needed.`,
+      `\`{ "action": "click", "axId": <id>, "description": "<what you are clicking>" }\` · \`{ "action": "type", "axId": <id>, "text": "<text>", "submit": false }\``,
+    );
+  }
+
+  lines.push(
     ``,
     `### scroll`,
     `\`{ "action": "scroll", "direction": "down"|"up", "amount": 400 }\` or \`{ "action": "scroll", "index": <n> }\` to scroll a specific element into view.`,
@@ -90,7 +119,9 @@ export function buildSystemPrompt(
     ``,
     `### navigate / back / search`,
     `\`{ "action": "navigate", "url": "<full URL>" }\` · \`{ "action": "navigate", "url": "<full URL>", "newTab": true }\` · \`{ "action": "back" }\``,
-    `\`{ "action": "search", "query": "<query>", "engine": "duckduckgo"|"google"|"bing" }\` opens a search-engine results page (default engine: duckduckgo).`,
+    options?.webSearch
+      ? `\`{ "action": "search", "query": "<query>" }\` returns result titles and URLs in the next observation as \`Last extract result:\`. The page does not change; \`navigate\` to the result you want.`
+      : `\`{ "action": "search", "query": "<query>", "engine": "duckduckgo"|"google"|"bing" }\` opens a search-engine results page (default engine: duckduckgo).`,
     ``,
     `### tabs`,
     `Tab ids come from the **Open tabs** list in the observation.`,
@@ -107,14 +138,32 @@ export function buildSystemPrompt(
     `### extract`,
     `Extract structured information from the current page using a secondary LLM. Cheaper than reasoning over multiple screenshots yourself when you just need facts/text. The extracted result is returned in the next observation as \`Last extract result:\`.`,
     `\`{ "action": "extract", "query": "List the top 5 result titles and their prices", "extractLinks": false }\``,
+    ``,
+    `### dialog`,
+    `Answer a JavaScript alert / confirm / prompt. When the observation starts with **A dialog is open**, the page is frozen: no other page action works until you answer. \`accept: true\` presses OK, \`false\` presses Cancel. \`promptText\` fills a prompt.`,
+    `\`{ "action": "dialog", "accept": true }\` · \`{ "action": "dialog", "accept": true, "promptText": "<text>" }\``,
+    ``,
+    `### checkpoint`,
+    `Save what you have gathered so far as JSON. If the run later fails or runs out of steps, the last checkpoint is still returned to the user. Use it on long tasks after each finished part.`,
+    `\`{ "action": "checkpoint", "name": "results", "value": { "rows": [ ... ] } }\``,
   );
 
   if (allowEvaluate) {
     lines.push(
       ``,
       `### evaluate (JS escape hatch)`,
-      `Run arbitrary JavaScript in the page context. Use this ONLY when no other action fits — e.g. shadow DOM access, complex selectors, custom widget state. The return value is stringified and returned in the next observation.`,
+      `Run arbitrary JavaScript in the page context. Use this ONLY when no other action fits — e.g. shadow DOM access, complex selectors, custom widget state. The return value is stringified and returned in the next observation as \`Last extract result:\`.`,
       `\`{ "action": "evaluate", "code": "return document.title" }\``,
+      `To run inside an iframe, including a cross-origin one the DOM snapshot cannot see, add \`frameUrl\` with any part of that frame's URL (see **Frames** in the observation): \`{ "action": "evaluate", "code": "return document.body.innerText", "frameUrl": "checkout.example.com" }\``,
+    );
+  }
+
+  if (options?.allowCdp) {
+    lines.push(
+      ``,
+      `### cdp (Chrome DevTools Protocol escape hatch)`,
+      `Send one CDP command to the current tab. Use this ONLY when no other action fits. The JSON result is returned in the next observation as \`Last extract result:\`, cut at 8 KB, so ask for narrow results. Nothing is kept between commands.`,
+      `\`{ "action": "cdp", "method": "Page.getLayoutMetrics" }\` · \`{ "action": "cdp", "method": "Runtime.evaluate", "params": { "expression": "location.href", "returnByValue": true } }\``,
     );
   }
 
@@ -138,6 +187,7 @@ export function buildSystemPrompt(
     `1. ALWAYS check the DOM snapshot first. If the target element is listed, use its \`index\`. Coordinates are a fallback.`,
     `2. For text-bearing targets, ALSO include the visible label in quotes in \`description\` — the runtime will use it as a third-tier fallback if the locator fails.`,
     `3. Dismiss cookie banners, consent dialogs, and modal popups FIRST — they intercept clicks on elements behind them.`,
+    `3b. Do NOT click reCAPTCHA, hCaptcha, or Cloudflare challenge widgets. The runtime solves widget CAPTCHAs in the page and will wait. For a full-page bot wall, wait, go back, or fail.`,
     `4. If a previous action clearly hit the wrong thing, do NOT repeat it. Pick a different element or a different action.`,
     `5. Batch independent actions when safe (e.g. filling 3 form fields). Don't batch when an action navigates or substantially changes the DOM.`,
     `6. NEVER hallucinate. Only report data you can actually see in the snapshot, screenshot, or an extract result.`,
@@ -211,8 +261,24 @@ export function buildUserMessage(
   nudge?: string,
   stepBudget?: { current: number; max: number },
   tabs?: TabInfo[],
+  extra?: {
+    /** A JavaScript dialog that is open. The page is frozen until it is answered. */
+    dialog?: BrowserDialog | null;
+    /** Accessibility snapshot text (`observation: "ax" | "both"`). */
+    axSnapshot?: string;
+    /** Child frame URLs, shown when `evaluate` can target them. */
+    frames?: string[];
+  },
 ): string {
   const lines: string[] = [];
+
+  if (extra?.dialog) {
+    lines.push(
+      `**⚠ A dialog is open** (${extra.dialog.type}): "${extra.dialog.message}"`,
+      `The page is frozen until you answer it: \`{ "action": "dialog", "accept": true }\` for OK, \`false\` for Cancel.`,
+      ``,
+    );
+  }
 
   lines.push(`**Task:** ${task}`);
   lines.push(`**Current URL:** ${pageUrl}`);
@@ -254,6 +320,22 @@ export function buildUserMessage(
     }
   }
 
+  if (extra?.axSnapshot !== undefined) {
+    lines.push(``);
+    if (extra.axSnapshot.trim().length === 0) {
+      lines.push(`**Accessibility snapshot:** no controls found. The page may be blank, blocked, or still loading.`);
+    } else {
+      lines.push(`**Accessibility snapshot (format: [ax<id>] role: "name" (state)):**`);
+      lines.push(extra.axSnapshot);
+    }
+  }
+
+  if (extra?.frames && extra.frames.length > 0) {
+    lines.push(``);
+    lines.push(`**Frames (pass part of one as \`frameUrl\` to \`evaluate\`):**`);
+    for (const url of extra.frames) lines.push(`- ${url}`);
+  }
+
   if (lastExtract) {
     lines.push(``);
     lines.push(`**Last extract result:**`);
@@ -283,9 +365,11 @@ export function summarizeAction(action: Record<string, unknown>): string {
   switch (action.action) {
     case "click":
       if (typeof action.index === "number") return `Clicked [${action.index}]: ${action.description ?? ""}`.trim();
+      if (typeof action.axId === "number") return `Clicked [ax${action.axId}]: ${action.description ?? ""}`.trim();
       return `Clicked at (${action.x}, ${action.y}): ${action.description ?? ""}`.trim();
     case "type":
       if (typeof action.index === "number") return `Typed into [${action.index}]: "${action.text}"`;
+      if (typeof action.axId === "number") return `Typed into [ax${action.axId}]: "${action.text}"`;
       return action.x != null
         ? `Clicked (${action.x}, ${action.y}) and typed "${action.text}"`
         : `Typed "${action.text}"`;
@@ -317,7 +401,13 @@ export function summarizeAction(action: Record<string, unknown>): string {
     case "find_text":
       return `Scrolled to text: "${action.text}"`;
     case "evaluate":
-      return `Evaluated JS`;
+      return action.frameUrl ? `Evaluated JS in frame "${action.frameUrl}"` : `Evaluated JS`;
+    case "cdp":
+      return `Sent CDP ${action.method}`;
+    case "dialog":
+      return action.accept ? `Accepted the dialog` : `Dismissed the dialog`;
+    case "checkpoint":
+      return `Saved checkpoint "${action.name}"`;
     case "dropdown_options":
       return `Read dropdown options at [${action.index}]`;
     case "select_dropdown":

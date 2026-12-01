@@ -1,3 +1,6 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
+import { basename, join, resolve } from "node:path";
 import type { ChatMessage, CostTracker, ModelProvider, TokenUsage, ToolDef } from "@agentium/core";
 import {
   ApprovalManager,
@@ -12,29 +15,35 @@ import {
   ToolExecutor,
   withAccountingContext,
 } from "@agentium/core";
+import { WebSearchToolkit } from "@agentium/core/toolkits/websearch";
 import { z } from "zod/v3";
 import {
   buildActionSpace,
   DEFAULT_MAX_ACTION_CHOICES,
   guessSearchQuery,
   isBlockedPageUrl,
-  isBotChallengeText,
   isResultTitle,
   isSearchResultsUrl,
   labelToAction,
   looksLikeResultList,
   SERP_TITLE_SELECTORS,
+  searchResultLines,
   searchUrl,
   titlesFromElements,
 } from "./action-space.js";
 import { BrowserProvider } from "./browser-provider.js";
+import { type CaptchaKind, classifyCaptcha, solveCaptchaInPage } from "./captcha.js";
 import type { CredentialVault } from "./credential-vault.js";
+import { buildJudgeMessages, parseJudgement } from "./judge.js";
 import { fnvHash, type LoopAdvice, LoopDetector } from "./loop-detector.js";
 import { buildSystemPrompt, buildUserMessage, summarizeAction } from "./prompts.js";
 import type {
   AgentOutput,
+  AxElement,
   BrowserAction,
   BrowserAgentConfig,
+  BrowserDialog,
+  BrowserJudgement,
   BrowserPlanner,
   BrowserRunOpts,
   BrowserRunOutput,
@@ -43,6 +52,45 @@ import type {
   DomScrollContext,
   SearchEngine,
 } from "./types.js";
+
+/** State one `run()` carries from the loop to its result. */
+interface RunState {
+  task: string;
+  extractedContent: string[];
+  ctx: RunContext;
+  /** Value of the last `checkpoint` action. */
+  checkpoint?: unknown;
+  /** Page work a dialog interrupted. It finishes once the dialog is answered. */
+  stalled: Promise<void> | null;
+}
+
+/** What the planner is shown at the start of a step. */
+interface Observation {
+  captcha: "continue" | "fail" | "wall";
+  pageInfo: { url: string; title: string };
+  domSnapshot?: string;
+  scrollCtx?: DomScrollContext;
+  elements: DomElement[];
+  axSnapshot?: string;
+  axElements: AxElement[];
+  frames: string[];
+  screenshot: Buffer;
+}
+
+/** Actions that do not touch the page, so they still work while a dialog freezes it. */
+const WORKS_DURING_DIALOG = new Set<BrowserAction["action"]>(["dialog", "wait", "checkpoint", "tool"]);
+
+/** Actions whose output is the point: the planner reads it on the next step. */
+const OUTPUT_FOR_PLANNER = new Set<BrowserAction["action"]>([
+  "extract",
+  "search",
+  "find_elements",
+  "search_page",
+  "evaluate",
+  "cdp",
+  "dropdown_options",
+  "tool",
+]);
 
 export class BrowserAgent {
   readonly name: string;
@@ -69,13 +117,31 @@ export class BrowserAgent {
   private maxRepeats: number;
   private useDOM: boolean;
   private allowEvaluate: boolean;
+  private allowCdp: boolean;
+  private observation: "dom" | "ax" | "both";
+  private dialogPolicy: "ask" | "accept" | "dismiss";
+  private downloadDir?: string;
+  private workspaceDir: string;
   private allowedDomains?: string[];
   private prohibitedDomains?: string[];
+  private blockIpAddresses: boolean;
   private storageState?: string;
   private cdpUrl?: string;
+  private browserChannel?: "chrome" | "chromium";
+  private driver?: "playwright" | "patchright";
+  private userDataDir?: string;
+  private keepAlive: boolean;
+  private webSearch?: BrowserAgentConfig["webSearch"];
+  private judge: boolean;
+  /** The browser `keepAlive` left open for the next run. */
+  private session: BrowserProvider | null = null;
+  private running = false;
   private recordVideo?: boolean | { dir: string };
   private credentials?: CredentialVault;
   private stealth?: import("./types.js").StealthConfig | boolean;
+  private solveCaptchas: boolean;
+  private captchaTimeoutMs: number;
+  private captchaFallback: "fail" | "human";
   private humanize?: import("./types.js").HumanizeConfig | boolean;
   private tools: ToolDef[];
   readonly approvalManager: ApprovalManager | null;
@@ -117,13 +183,28 @@ export class BrowserAgent {
     this.maxRepeats = config.maxRepeats ?? 3;
     this.useDOM = config.useDOM ?? true;
     this.allowEvaluate = config.allowEvaluate ?? false;
+    this.allowCdp = config.allowCdp ?? false;
+    this.observation = config.observation ?? "dom";
+    this.dialogPolicy = config.dialogPolicy ?? "ask";
+    this.downloadDir = config.downloadDir;
+    this.workspaceDir = resolve(config.workspaceDir ?? "browser-workspace");
     this.allowedDomains = config.allowedDomains;
     this.prohibitedDomains = config.prohibitedDomains;
+    this.blockIpAddresses = config.blockIpAddresses ?? false;
     this.storageState = config.storageState;
     this.cdpUrl = config.cdpUrl;
+    this.browserChannel = config.browserChannel;
+    this.driver = config.driver;
+    this.userDataDir = config.userDataDir;
+    this.keepAlive = config.keepAlive ?? false;
+    this.webSearch = config.webSearch;
+    this.judge = config.judge ?? false;
     this.recordVideo = config.recordVideo;
     this.credentials = config.credentials;
     this.stealth = config.stealth;
+    this.solveCaptchas = config.solveCaptchas ?? true;
+    this.captchaTimeoutMs = config.captchaTimeoutMs ?? 120_000;
+    this.captchaFallback = config.captchaFallback ?? "fail";
     this.humanize = config.humanize;
     this.eventBus = config.eventBus ?? new EventBus();
     this.tools = config.tools ?? [];
@@ -199,10 +280,9 @@ export class BrowserAgent {
       executionPolicy: this.executionPolicy,
       agentName: this.name,
     });
-    const browser = new BrowserProvider();
     const steps: BrowserStep[] = [];
+    const run: RunState = { task, ctx, extractedContent: [], stalled: null };
     const actionHistory: string[] = [];
-    const extractedContent: string[] = [];
     let lastExtractResult: string | undefined;
     let consecutiveFailures = 0;
     let lastActionWasScreenshot = false;
@@ -235,50 +315,80 @@ export class BrowserAgent {
       overrideSystemMessage: this.overrideSystemMessage,
       maxActionsPerStep: this.maxActionsPerStep,
       allowEvaluate: this.allowEvaluate,
+      allowCdp: this.allowCdp,
+      observation: this.observation,
+      webSearch: !!this.webSearch,
       tools: this.tools,
       useVision: this.useVision,
       useDOM: this.useDOM,
       useThinking: this.useThinking,
     });
 
+    if (this.keepAlive && this.running) {
+      // One kept-alive browser has one page: a second run would drive it at the same time.
+      return {
+        result: "Error: this keepAlive agent is already running a task. Wait for it to finish.",
+        success: false,
+        steps,
+        finalUrl: "",
+        finalScreenshot: Buffer.alloc(0),
+        durationMs: Date.now() - startTime,
+        extractedContent: run.extractedContent,
+      };
+    }
+    const reused = this.keepAlive ? this.session : null;
+    const browser = reused ?? new BrowserProvider();
+    if (this.keepAlive) this.running = true;
+
     try {
       if (ctx.signal?.aborted) throw new Error("Browser run cancelled");
       if (ctx.runMode === "plan") throw new Error("Native browser operations are not supported in plan mode");
-      this.logger.info("Launching browser", {
-        headless: this.headless,
-        viewport: this.viewport,
-        useDOM: this.useDOM,
-        useVision: this.useVision,
-        useThinking: this.useThinking,
-        cdpUrl: this.cdpUrl ?? undefined,
-        recordVideo: !!this.recordVideo,
-        stealth: !!this.stealth,
-        humanize: !!this.humanize,
-      });
+      if (reused) {
+        this.logger.info("Reusing the kept-alive browser");
+      } else {
+        this.logger.info("Launching browser", {
+          headless: this.headless,
+          viewport: this.viewport,
+          useDOM: this.useDOM,
+          useVision: this.useVision,
+          useThinking: this.useThinking,
+          cdpUrl: this.cdpUrl ?? undefined,
+          recordVideo: !!this.recordVideo,
+          stealth: !!this.stealth,
+          humanize: !!this.humanize,
+        });
 
-      await browser.launch({
-        headless: this.headless,
-        viewport: this.viewport,
-        storageState: this.storageState,
-        recordVideo: this.recordVideo,
-        stealth: this.stealth,
-        humanize: this.humanize,
-        cdpUrl: this.cdpUrl,
-      });
+        await browser.launch({
+          headless: this.headless,
+          viewport: this.viewport,
+          storageState: this.storageState,
+          recordVideo: this.recordVideo,
+          stealth: this.stealth,
+          humanize: this.humanize,
+          cdpUrl: this.cdpUrl,
+          dialogPolicy: this.dialogPolicy,
+          downloadDir: this.downloadDir,
+          browserChannel: this.browserChannel,
+          userDataDir: this.userDataDir,
+          driver: this.driver,
+        });
+        if (this.keepAlive) this.session = browser;
+      }
 
       // ── Decide the starting URL ────────────────────────────────
-      const startUrl = opts?.startUrl ?? this.defaultStartUrl ?? this.detectUrlInTask(task);
+      // A reused browser stays where the last run left it unless this run names a URL.
+      const startUrl = opts?.startUrl ?? (reused ? undefined : this.defaultStartUrl) ?? this.detectUrlInTask(task);
       if (startUrl) {
         this.logger.info("Navigating to start URL", { url: startUrl });
         this.assertDomainAllowed(startUrl);
-        await browser.navigate(startUrl);
-        await this.navigationHealthCheck(browser, startUrl);
+        const arrived = await this.untilDialog(browser, run, browser.navigate(startUrl));
+        if (arrived) await this.untilDialog(browser, run, this.navigationHealthCheck(browser, startUrl));
       }
 
       // ── Run initialActions (no LLM cost) ───────────────────────
-      for (const ia of this.initialActions) {
+      for (const ia of reused ? [] : this.initialActions) {
         try {
-          await this.executeAction(browser, ia, actionHistory, extractedContent, ctx, executor);
+          await this.untilDialog(browser, run, this.executeAction(browser, ia, actionHistory, run, ctx, executor));
         } catch (e: any) {
           this.logger.warn("initialAction failed", { action: ia, error: e?.message });
         }
@@ -288,39 +398,57 @@ export class BrowserAgent {
       // ── Main loop ──────────────────────────────────────────────
       for (let step = 0; step < maxSteps; step++) {
         if (ctx.signal?.aborted) throw new Error("Browser run cancelled");
-        const pageInfo = await browser.getPageInfo();
 
-        // ── Build DOM snapshot + scroll context ────────────────
-        let domSnapshot: string | undefined;
-        let scrollCtx: DomScrollContext | undefined;
-        let elements: DomElement[] = [];
-        if (this.useDOM) {
-          const dom = await browser.extractDOM();
-          domSnapshot = dom.text;
-          scrollCtx = dom.scroll;
-          elements = dom.elements;
+        // A redirect can land after the action that caused it was checked.
+        const strayed = await this.enforceUrlGuard(browser);
+        if (strayed) actionHistory.push(`(${strayed})`);
+        for (const notice of browser.takeNotices()) actionHistory.push(`(${this.mask(notice)})`);
+
+        // ── Observe the page, unless a dialog has frozen it ────
+        const wantVision = this.shouldCaptureVision(step, lastActionWasScreenshot);
+        let dialog = browser.pendingDialog();
+        const seen = dialog ? null : await this.untilDialog(browser, run, this.observe(browser, ctx, opts, wantVision));
+        if (!seen) dialog = browser.pendingDialog();
+        const obs = seen?.value ?? this.frozenObservation(browser);
+        if (obs.captcha === "fail") {
+          return await this.finalize(browser, steps, startTime, opts, run, {
+            result: "CAPTCHA was not cleared.",
+            success: false,
+          });
         }
+        // The page moved to a blocked host while it was being read: drop what was read.
+        if (this.pageBlockReason(obs.pageInfo.url)) {
+          const moved = await this.enforceUrlGuard(browser);
+          if (moved) actionHistory.push(`(${moved})`);
+          continue;
+        }
+        const { captcha, pageInfo, domSnapshot, scrollCtx, elements, screenshot } = obs;
         const tabs = browser.listTabs();
 
         // ── Page-stagnation detection ──────────────────────────
-        const pageAdvice = loop.recordPage({
-          url: pageInfo.url,
-          interactiveCount: scrollCtx?.totalInteractive ?? 0,
-          textHash: fnvHash(domSnapshot ?? ""),
-        });
+        const pageAdvice: LoopAdvice = dialog
+          ? { severity: "none" }
+          : loop.recordPage({
+              url: pageInfo.url,
+              interactiveCount: scrollCtx?.totalInteractive ?? obs.axElements.length,
+              textHash: fnvHash(`${domSnapshot ?? ""}${obs.axSnapshot ?? ""}`),
+            });
         if (pageAdvice.severity === "abort") {
-          return await this.finalize(browser, steps, startTime, opts, extractedContent, {
+          return await this.finalize(browser, steps, startTime, opts, run, {
             result: pageAdvice.message ?? "Auto-stopped: page is stagnant.",
             success: false,
           });
         }
 
-        const wantVision = this.shouldCaptureVision(step, lastActionWasScreenshot);
-        const screenshot = wantVision ? await browser.screenshot() : Buffer.alloc(0);
-        if (wantVision) this.eventBus.emit("browser.screenshot", { data: screenshot });
+        if (wantVision && !dialog) this.eventBus.emit("browser.screenshot", { data: screenshot });
 
         const isLastStep = step === maxSteps - 1;
         const nudgeParts: string[] = [];
+        if (captcha === "wall") {
+          nudgeParts.push(
+            "This looks like a bot wall (Cloudflare or similar), not a widget CAPTCHA. Wait, go back, or fail. Do not click challenge widgets.",
+          );
+        }
         if (pageAdvice.severity !== "none" && pageAdvice.message) nudgeParts.push(pageAdvice.message);
         if (isLastStep) {
           nudgeParts.push(
@@ -341,6 +469,7 @@ export class BrowserAgent {
           nudge,
           { current: step, max: maxSteps },
           tabs,
+          { dialog, axSnapshot: obs.axSnapshot, frames: obs.frames },
         );
 
         this.logger.debug("Calling planner", { step, url: pageInfo.url, planner: this.planner, vision: wantVision });
@@ -353,6 +482,8 @@ export class BrowserAgent {
             url: pageInfo.url,
             title: pageInfo.title,
             elements,
+            axElements: obs.axElements,
+            dialog,
             tabs,
             actionHistory,
             lastExtract: lastExtractResult,
@@ -369,7 +500,7 @@ export class BrowserAgent {
             consecutiveFailures++;
             actionHistory.push(`(model call failed — retrying, ${consecutiveFailures}/${this.maxFailures})`);
             if (consecutiveFailures > this.maxFailures) {
-              return await this.forceDone(browser, steps, startTime, opts, extractedContent, actionHistory, "model");
+              return await this.forceDone(browser, steps, startTime, opts, run, actionHistory, "model");
             }
             continue;
           }
@@ -383,7 +514,7 @@ export class BrowserAgent {
           consecutiveFailures++;
           this.logger.warn("Failed to parse planner response", { planner: this.planner, consecutiveFailures });
           if (consecutiveFailures > this.maxFailures) {
-            return await this.forceDone(browser, steps, startTime, opts, extractedContent, actionHistory, "parse");
+            return await this.forceDone(browser, steps, startTime, opts, run, actionHistory, "parse");
           }
           actionHistory.push("(invalid JSON response — retrying)");
           continue;
@@ -450,20 +581,28 @@ export class BrowserAgent {
           let stepOk = true;
           let stepOutput: string | undefined;
           try {
-            const exec = await this.executeAction(browser, action, actionHistory, extractedContent, ctx, executor);
-            stepOutput = exec?.output;
-            if (exec?.didNavigate) {
+            // With a dialog already open the action either answers it or is refused: nothing to race.
+            const frozen = action.action === "dialog" || browser.pendingDialog() !== null;
+            const work = this.executeAction(browser, action, actionHistory, run, ctx, executor);
+            const ran = frozen ? { value: await work } : await this.untilDialog(browser, run, work);
+            const exec = ran?.value;
+            const blocked = ran ? await this.enforceUrlGuard(browser) : undefined;
+            if (!ran) {
+              const opened = browser.pendingDialog();
+              stepOutput = `A ${opened?.type ?? "JavaScript"} dialog opened: "${opened?.message ?? ""}". The page is frozen until it is answered.`;
               didNavigate = true;
-              await this.navigationHealthCheck(browser, pageInfo.url);
-            }
-            if (
-              exec?.output &&
-              (action.action === "extract" ||
-                action.action === "search" ||
-                action.action === "find_elements" ||
-                action.action === "search_page")
-            ) {
-              lastExtractResult = exec.output;
+            } else if (blocked) {
+              stepOk = false;
+              stepOutput = blocked;
+              actionHistory.push(`(${blocked})`);
+              didNavigate = true;
+            } else {
+              stepOutput = exec?.output;
+              if (exec?.didNavigate) {
+                didNavigate = true;
+                await this.untilDialog(browser, run, this.navigationHealthCheck(browser, pageInfo.url));
+              }
+              if (exec?.output && OUTPUT_FOR_PLANNER.has(action.action)) lastExtractResult = exec.output;
             }
             if (action.action === "screenshot") lastActionWasScreenshot = true;
           } catch (e: any) {
@@ -508,17 +647,19 @@ export class BrowserAgent {
         }
 
         if (didTerminate) {
-          return await this.finalize(browser, steps, startTime, opts, extractedContent, didTerminate);
+          return await this.finalize(browser, steps, startTime, opts, run, didTerminate);
         }
       }
 
       // Max steps exhausted — force a salvage `done` rather than just bailing.
       this.logger.warn("Max steps reached without explicit done", { maxSteps });
-      return await this.forceDone(browser, steps, startTime, opts, extractedContent, actionHistory, "max_steps");
+      return await this.forceDone(browser, steps, startTime, opts, run, actionHistory, "max_steps");
     } catch (error: any) {
       this.logger.error("Browser agent error", { error: error.message });
       this.eventBus.emit("browser.error", { error });
+      // The page is in an unknown state, so a kept-alive browser is not kept.
       await browser.close();
+      if (this.session === browser) this.session = null;
 
       return {
         result: `Error: ${error.message}`,
@@ -527,12 +668,24 @@ export class BrowserAgent {
         finalUrl: "",
         finalScreenshot: Buffer.alloc(0),
         durationMs: Date.now() - startTime,
-        extractedContent,
+        extractedContent: run.extractedContent,
+        checkpoint: run.checkpoint,
       };
     } finally {
+      if (this.keepAlive) this.running = false;
       // An inherited run may still have parallel approvals owned by its caller.
       if (!opts?.context) this.approvalManager?.cancelRun(ctx.runId);
     }
+  }
+
+  /**
+   * Close the browser a `keepAlive` agent left open. Safe to call when
+   * nothing is open.
+   */
+  async close(): Promise<void> {
+    const session = this.session;
+    this.session = null;
+    if (session) await session.close();
   }
 
   /**
@@ -580,20 +733,138 @@ export class BrowserAgent {
     return match ? match[0] : undefined;
   }
 
+  private mask(text: string): string {
+    return this.credentials ? this.credentials.mask(text) : text;
+  }
+
+  /**
+   * Run page work, but stop waiting when a dialog opens and freezes the
+   * page. Returns null in that case and parks the unfinished work on
+   * `run.stalled`; it completes once the dialog is answered.
+   */
+  private async untilDialog<T>(
+    browser: BrowserProvider,
+    run: RunState,
+    work: Promise<T>,
+  ): Promise<{ value: T } | null> {
+    const outcome = await browser.untilDialog(work);
+    if ("value" in outcome) return outcome;
+    const earlier = run.stalled;
+    run.stalled = earlier ? earlier.then(() => outcome.settled) : outcome.settled;
+    return null;
+  }
+
+  /** Gather what the planner sees this step: CAPTCHA state, page info, control lists, screenshot. */
+  private async observe(
+    browser: BrowserProvider,
+    ctx: RunContext,
+    opts: BrowserRunOpts | undefined,
+    wantVision: boolean,
+  ): Promise<Observation> {
+    const obs: Observation = {
+      captcha: await this.handleCaptcha(browser, ctx, opts),
+      pageInfo: { url: "", title: "" },
+      elements: [],
+      axElements: [],
+      frames: [],
+      screenshot: Buffer.alloc(0),
+    };
+    if (obs.captcha === "fail") return obs;
+    obs.pageInfo = await browser.getPageInfo();
+    if (this.useDOM && this.observation !== "ax") {
+      const dom = await browser.extractDOM();
+      obs.domSnapshot = dom.text;
+      obs.scrollCtx = dom.scroll;
+      obs.elements = dom.elements;
+    }
+    if (this.observation !== "dom") {
+      const ax = await browser.extractAx();
+      obs.axSnapshot = ax.text;
+      obs.axElements = ax.elements;
+    }
+    if (this.allowEvaluate) obs.frames = browser.listFrames();
+    if (wantVision) obs.screenshot = await browser.screenshot();
+    return obs;
+  }
+
+  /** What can be known without touching a page that a dialog has frozen. */
+  private frozenObservation(browser: BrowserProvider): Observation {
+    const url = browser.listTabs().find((tab) => tab.active)?.url ?? "";
+    return {
+      captcha: "continue",
+      pageInfo: { url, title: "" },
+      elements: [],
+      axElements: [],
+      frames: [],
+      screenshot: Buffer.alloc(0),
+    };
+  }
+
+  /** Why this host is off limits, or undefined when it is allowed. */
+  private hostBlockReason(host: string): string | undefined {
+    // URL hostnames wrap IPv6 in brackets; numeric forms like 0x7f.1 are already normalized.
+    if (this.blockIpAddresses && isIP(host.replace(/^\[|\]$/g, "")) !== 0) {
+      return `${host} is an IP address and blockIpAddresses is on`;
+    }
+    if (this.allowedDomains?.length && !this.allowedDomains.some((p) => matchDomain(host, p))) {
+      return `${host} is not in allowedDomains`;
+    }
+    if (this.prohibitedDomains?.length && this.prohibitedDomains.some((p) => matchDomain(host, p))) {
+      return `${host} is in prohibitedDomains`;
+    }
+    return undefined;
+  }
+
+  private get guardsUrls(): boolean {
+    return !!(this.allowedDomains?.length || this.prohibitedDomains?.length || this.blockIpAddresses);
+  }
+
   private assertDomainAllowed(url: string): void {
-    if (!this.allowedDomains?.length && !this.prohibitedDomains?.length) return;
+    if (!this.guardsUrls) return;
     let host: string;
     try {
       host = new URL(url).hostname.toLowerCase();
     } catch {
       throw new Error(`Cannot parse URL for domain check: ${url}`);
     }
-    if (this.allowedDomains?.length && !this.allowedDomains.some((p) => matchDomain(host, p))) {
-      throw new Error(`Navigation blocked: ${host} is not in allowedDomains`);
+    const reason = this.hostBlockReason(host);
+    if (reason) throw new Error(`Navigation blocked: ${reason}`);
+  }
+
+  /**
+   * Check where the active tab actually is. `assertDomainAllowed` only sees
+   * URLs the planner names; a click, script, or redirect can go anywhere.
+   * On a blocked host this goes back (or to a blank page when there is
+   * nothing to go back to) and returns the message for the planner.
+   */
+  private async enforceUrlGuard(browser: BrowserProvider): Promise<string | undefined> {
+    if (!this.guardsUrls || browser.pendingDialog()) return undefined;
+    const reason = this.pageBlockReason(browser.currentUrl());
+    if (!reason) return undefined;
+    this.logger.warn("Page left the allowed hosts", { reason });
+    let landed = "Went back";
+    try {
+      await browser.back();
+    } catch {
+      // No history, or the previous page would not load: handled below.
     }
-    if (this.prohibitedDomains?.length && this.prohibitedDomains.some((p) => matchDomain(host, p))) {
-      throw new Error(`Navigation blocked: ${host} is in prohibitedDomains`);
+    if (this.pageBlockReason(browser.currentUrl())) {
+      await browser.blank();
+      landed = "Opened a blank page instead";
     }
+    return `Blocked: ${reason}. ${landed}.`;
+  }
+
+  /** `hostBlockReason` for a page URL. Pages that are not on the web (about:blank, error pages) pass. */
+  private pageBlockReason(url: string): string | undefined {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return undefined;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+    return this.hostBlockReason(parsed.hostname.toLowerCase());
   }
 
   /**
@@ -711,6 +982,8 @@ export class BrowserAgent {
     url: string;
     title: string;
     elements: DomElement[];
+    axElements?: AxElement[];
+    dialog?: BrowserDialog | null;
     tabs: Array<{ id: string; url: string; active: boolean }>;
     actionHistory: string[];
     lastExtract?: string;
@@ -721,7 +994,12 @@ export class BrowserAgent {
   }): Promise<{ envelope: AgentOutput | null; modelUsed: ModelProvider; usage?: TokenUsage }> {
     const alreadySearched = args.actionHistory.some((h) => /^Searched /.test(h));
     const alreadyWaited = args.actionHistory.some((h) => /^Waited /.test(h));
-    const foundTitles = args.lastExtract ?? titlesFromElements(args.elements);
+    // With `observation: "ax"` there is no DOM list, so result titles come from accessibility links.
+    const titled =
+      args.elements.length > 0
+        ? args.elements
+        : (args.axElements ?? []).map((e) => ({ tag: "", role: e.role, label: e.name }));
+    const foundTitles = args.lastExtract ?? titlesFromElements(titled);
     const space = buildActionSpace(args.elements, args.tabs, {
       max: this.maxActionChoices,
       pagesBelow: args.pagesBelow,
@@ -729,6 +1007,8 @@ export class BrowserAgent {
       allowSearch: !alreadySearched && !isSearchResultsUrl(args.url) && !isBlockedPageUrl(args.url),
       allowDone: looksLikeResultList(foundTitles),
       allowWait: !alreadyWaited,
+      ax: args.axElements,
+      dialog: args.dialog,
     });
     const provider = this.getJev();
     args.signal?.throwIfAborted();
@@ -744,13 +1024,15 @@ export class BrowserAgent {
               title: args.title,
               lastActions: args.actionHistory.slice(-8),
               lastExtract: args.lastExtract,
-              visibleTitles: titlesFromElements(args.elements, 8),
+              visibleTitles: titlesFromElements(titled, 8),
               tabs: args.tabs,
-              hint: looksLikeResultList(foundTitles)
-                ? "Result titles are in lastExtract. Pick done."
-                : alreadySearched
-                  ? "A search already ran. Wait or click a result title. Do not search again."
-                  : undefined,
+              hint: args.dialog
+                ? "A dialog is open and the page is frozen. Accept or dismiss it."
+                : looksLikeResultList(foundTitles)
+                  ? "Result titles are in lastExtract. Pick done."
+                  : alreadySearched
+                    ? "A search already ran. Wait or click a result title. Do not search again."
+                    : undefined,
             }),
           },
         ],
@@ -783,7 +1065,7 @@ export class BrowserAgent {
           pick === "done"
             ? looksLikeResultList(args.lastExtract ?? "")
               ? args.lastExtract
-              : titlesFromElements(args.elements) || args.lastExtract || "Done"
+              : titlesFromElements(titled) || args.lastExtract || "Done"
             : undefined,
       };
       const action = labelToAction(pick, extras);
@@ -797,13 +1079,85 @@ export class BrowserAgent {
   }
 
   private async pageLooksBlocked(browser: BrowserProvider): Promise<boolean> {
-    const info = await browser.getPageInfo();
-    if (isBlockedPageUrl(info.url)) return true;
     try {
-      return isBotChallengeText(await browser.visibleText());
+      return classifyCaptcha(await browser.captchaSignals()) !== "none";
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Detect a widget CAPTCHA, freeze the task planner, and solve it in the page.
+   * Walls are left to stealth / the planner.
+   */
+  private async handleCaptcha(
+    browser: BrowserProvider,
+    ctx: RunContext,
+    opts?: BrowserRunOpts,
+  ): Promise<"continue" | "fail" | "wall"> {
+    if (!this.solveCaptchas) return "continue";
+    let kind: CaptchaKind = "none";
+    try {
+      kind = classifyCaptcha(await browser.captchaSignals());
+    } catch {
+      return "continue";
+    }
+    if (kind === "none") return "continue";
+    if (kind === "cloudflare_wall" || kind === "bot_wall") return "wall";
+
+    this.eventBus.emit("browser.captcha", { kind });
+    this.logger.info("CAPTCHA detected — solving in page", { kind });
+
+    const status = await solveCaptchaInPage({
+      page: browser,
+      timeoutMs: this.captchaTimeoutMs,
+      signal: ctx.signal,
+      sleep: (ms) => this.sleep(ms),
+      askGrid: (screenshot) => this.askCaptchaGrid(screenshot, opts?.apiKey, ctx.signal),
+      onKind: (next) => {
+        kind = next;
+      },
+    });
+
+    if (status === "solved" || status === "none") {
+      this.eventBus.emit("browser.captcha_solved", { kind });
+      return "continue";
+    }
+    if (status === "wall") return "wall";
+
+    this.eventBus.emit("browser.captcha_stuck", { kind });
+    if (this.captchaFallback === "human") {
+      const deadline = Date.now() + this.captchaTimeoutMs;
+      while (Date.now() < deadline) {
+        ctx.signal?.throwIfAborted();
+        await this.sleep(2_000);
+        const current = classifyCaptcha(await browser.captchaSignals());
+        if (current === "none") {
+          this.eventBus.emit("browser.captcha_solved", { kind: current });
+          return "continue";
+        }
+        if (current === "cloudflare_wall" || current === "bot_wall") return "wall";
+      }
+    }
+    return "fail";
+  }
+
+  private async askCaptchaGrid(screenshot: Buffer, apiKey?: string, signal?: AbortSignal): Promise<string> {
+    const messages: ChatMessage[] = [
+      {
+        role: "user",
+        content: [
+          { type: "image", data: screenshot.toString("base64"), mimeType: "image/png" },
+          {
+            type: "text",
+            text: 'This is a CAPTCHA image grid in the page. Reply JSON only: {"cells":[0,2],"submit":true} — 0-indexed left-to-right, top-to-bottom. If the challenge is already gone or only a checked box, {"cells":[],"done":true}.',
+          },
+        ],
+      },
+    ];
+    const { response } = await this.callModelWithFallback(messages, apiKey, signal);
+    const content = response?.message?.content;
+    return typeof content === "string" ? content : "";
   }
 
   private async scrapeSerpTitles(browser: BrowserProvider): Promise<string> {
@@ -935,10 +1289,11 @@ export class BrowserAgent {
     steps: BrowserStep[],
     startTime: number,
     opts: BrowserRunOpts | undefined,
-    extractedContent: string[],
+    run: RunState,
     actionHistory: string[],
     reason: "model" | "parse" | "max_steps",
   ): Promise<BrowserRunOutput> {
+    const { extractedContent } = run;
     const reasonLine =
       reason === "model"
         ? "Model call failed too many consecutive times."
@@ -948,7 +1303,7 @@ export class BrowserAgent {
     const tail = actionHistory.slice(-5).join(" → ");
     const extracts = extractedContent.length > 0 ? `\n\nExtracts so far:\n${extractedContent.join("\n---\n")}` : "";
     const result = `${reasonLine}\nLast actions: ${tail || "(none)"}${extracts}`;
-    return await this.finalize(browser, steps, startTime, opts, extractedContent, {
+    return await this.finalize(browser, steps, startTime, opts, run, {
       result,
       success: false,
     });
@@ -959,12 +1314,18 @@ export class BrowserAgent {
     steps: BrowserStep[],
     startTime: number,
     opts: BrowserRunOpts | undefined,
-    extractedContent: string[],
+    run: RunState,
     outcome: { result: string; success: boolean },
   ): Promise<BrowserRunOutput> {
+    // A dialog nobody answered would freeze the screenshot below. Cancel is the safe answer.
+    await browser.dismissDialogs();
+    if (run.stalled) await run.stalled;
+
     let finalScreenshot: Buffer;
     let finalInfo: { url: string; title: string };
     try {
+      // The final screenshot must not be of a host the run was barred from.
+      await this.enforceUrlGuard(browser);
       finalScreenshot = await browser.screenshot();
       finalInfo = await browser.getPageInfo();
     } catch {
@@ -986,7 +1347,14 @@ export class BrowserAgent {
       videoPath = (await browser.getVideoPath()) ?? undefined;
     }
 
-    await browser.close();
+    const downloads = await browser.takeDownloads();
+
+    // `keepAlive` leaves the browser on `this.session` for the next run.
+    if (!this.keepAlive) await browser.close();
+
+    const judgement = this.judge
+      ? await this.judgeRun(run, steps, outcome, finalInfo.url, finalScreenshot, opts?.apiKey)
+      : undefined;
 
     const output: BrowserRunOutput = {
       result: outcome.result,
@@ -996,8 +1364,11 @@ export class BrowserAgent {
       finalScreenshot,
       durationMs: Date.now() - startTime,
       videoPath,
-      extractedContent,
+      extractedContent: run.extractedContent,
     };
+    if (downloads.length > 0) output.downloads = downloads;
+    if (run.checkpoint !== undefined) output.checkpoint = run.checkpoint;
+    if (judgement) output.judgement = judgement;
 
     if (this.memoryManager) {
       const sessionId = opts?.context?.sessionId ?? opts?.sessionId ?? `browser_${startTime}`;
@@ -1032,6 +1403,52 @@ export class BrowserAgent {
   }
 
   /**
+   * Ask the model whether the finished run did what the task asked.
+   * Advisory: the verdict is reported next to `success`, never in place of
+   * it. Returns undefined when the model call fails or the reply is not a verdict.
+   */
+  private async judgeRun(
+    run: RunState,
+    steps: BrowserStep[],
+    outcome: { result: string; success: boolean },
+    finalUrl: string,
+    screenshot: Buffer,
+    apiKey?: string,
+  ): Promise<BrowserJudgement | undefined> {
+    // Jev answers closed questions only; a verdict needs a text model.
+    const model = this.model.providerId === "jev" ? this.pageExtractionLLM : this.model;
+    if (!model) {
+      this.logger.warn("judge skipped: no text model. Set pageExtractionLLM.");
+      return undefined;
+    }
+    try {
+      const messages = buildJudgeMessages({
+        task: run.task,
+        result: outcome.result,
+        success: outcome.success,
+        steps,
+        finalUrl,
+        screenshot,
+        mask: (text) => this.mask(text),
+      });
+      const response = await meteredGenerate(model, messages, {
+        temperature: 0,
+        maxTokens: 800,
+        apiKey,
+        signal: run.ctx.signal,
+        responseFormat: "json",
+      });
+      const raw = typeof response.message.content === "string" ? response.message.content : "";
+      const verdict = parseJudgement(raw);
+      if (!verdict) this.logger.warn("judge reply was not a verdict", { raw: raw.slice(0, 200) });
+      return verdict ?? undefined;
+    } catch (e: any) {
+      this.logger.warn("judge call failed", { error: e?.message });
+      return undefined;
+    }
+  }
+
+  /**
    * Execute a single action. Returns `{ output?, didNavigate? }` for the
    * caller's state tracking. May throw — the loop handles failure-budget
    * accounting in that case.
@@ -1040,16 +1457,24 @@ export class BrowserAgent {
     browser: BrowserProvider,
     action: BrowserAction,
     _actionHistory: string[],
-    extractedContent: string[],
+    run: RunState,
     ctx: RunContext,
     executor: ToolExecutor,
   ): Promise<{ output?: string; didNavigate?: boolean }> {
     if (ctx.signal?.aborted) throw new Error("Browser run cancelled");
+    const open = browser.pendingDialog();
+    if (open && !WORKS_DURING_DIALOG.has(action.action)) {
+      throw new Error(`A ${open.type} dialog is open ("${open.message}"). Answer it with the dialog action first.`);
+    }
     switch (action.action) {
       case "click": {
         // Indexed click is the most reliable path.
         if (typeof action.index === "number") {
           const ok = await browser.clickByIndex(action.index);
+          if (ok) return {};
+        }
+        if (typeof action.axId === "number") {
+          const ok = await browser.clickByAx(action.axId);
           if (ok) return {};
         }
         // Text-locator fallback from action.description.
@@ -1063,7 +1488,7 @@ export class BrowserAgent {
           await browser.click(action.x, action.y);
           return {};
         }
-        throw new Error(`click action has no resolvable target (index/text/coordinates)`);
+        throw new Error(`click action has no resolvable target (index/axId/text/coordinates)`);
       }
 
       case "type": {
@@ -1077,6 +1502,16 @@ export class BrowserAgent {
             submit,
           });
           if (ok) return {};
+        }
+        if (typeof action.axId === "number") {
+          const ok = await browser.typeByAx(action.axId, cleanText, { clear: action.clear, submit });
+          if (ok) return {};
+          // Never fall through to "type into whatever has focus": the text may be a credential.
+          if (typeof action.x !== "number" || typeof action.y !== "number") {
+            throw new Error(
+              `type: [ax${action.axId}] is not in the current accessibility snapshot or is not on screen`,
+            );
+          }
         }
         if (typeof action.x === "number" && typeof action.y === "number") {
           await browser.clickAndType(action.x, action.y, cleanText);
@@ -1110,6 +1545,13 @@ export class BrowserAgent {
       }
 
       case "search": {
+        if (this.webSearch) {
+          // A search API answers without loading a results page, so there is nothing to bot-block.
+          const [tool] = new WebSearchToolkit(this.webSearch).getTools();
+          const found = await tool.execute({ query: action.query }, ctx);
+          const lines = searchResultLines(typeof found === "string" ? found : found.content);
+          return { output: lines || `No results for "${action.query}"` };
+        }
         const engine = action.engine ?? this.searchEngine;
         const url = searchUrl(action.query, engine);
         this.assertDomainAllowed(url);
@@ -1192,8 +1634,41 @@ export class BrowserAgent {
         if (!this.allowEvaluate) {
           throw new Error("evaluate is disabled. Set allowEvaluate: true on BrowserAgent to enable.");
         }
-        const out = await browser.evaluate(action.code);
-        return { output: `evaluate → ${out}` };
+        const out = await browser.evaluate(action.code, action.frameUrl);
+        return { output: `evaluate → ${this.mask(out)}` };
+      }
+
+      case "cdp": {
+        if (!this.allowCdp) {
+          throw new Error("cdp is disabled. Set allowCdp: true on BrowserAgent to enable.");
+        }
+        const out = await browser.cdp(action.method, action.params);
+        return { output: `cdp ${action.method} → ${this.mask(out)}` };
+      }
+
+      case "dialog": {
+        const answered = await browser.answerDialog(action.accept, action.promptText);
+        if (!answered) throw new Error("No dialog is open.");
+        // Let the click or navigation the dialog froze finish before the next step reads the page.
+        const stalled = run.stalled;
+        run.stalled = null;
+        if (stalled) await this.untilDialog(browser, run, stalled);
+        return {
+          output: `${action.accept ? "Accepted" : "Dismissed"} the ${answered.type} dialog "${answered.message}"`,
+        };
+      }
+
+      case "checkpoint": {
+        const stem =
+          basename(action.name)
+            .replace(/\.json$/i, "")
+            .replace(/[^A-Za-z0-9._-]+/g, "_") || "checkpoint";
+        const value = this.credentials ? maskDeep(action.value, (text) => this.mask(text)) : action.value;
+        const path = join(this.workspaceDir, `${stem}.json`);
+        await mkdir(this.workspaceDir, { recursive: true });
+        await writeFile(path, JSON.stringify(value ?? null, null, 2), "utf8");
+        run.checkpoint = value;
+        return { output: `Saved checkpoint to ${path}` };
       }
 
       case "dropdown_options": {
@@ -1237,8 +1712,8 @@ export class BrowserAgent {
         });
         ctx.signal?.throwIfAborted();
         const out = typeof response.message.content === "string" ? response.message.content : "";
-        const masked = this.credentials ? this.credentials.mask(out) : out;
-        extractedContent.push(masked);
+        const masked = this.mask(out);
+        run.extractedContent.push(masked);
         return { output: masked };
       }
 
@@ -1313,6 +1788,16 @@ export class BrowserAgent {
     if (skip.has(keyword.toLowerCase())) return undefined;
     return keyword;
   }
+}
+
+/** Apply `mask` to every string inside a JSON value. */
+function maskDeep(value: unknown, mask: (text: string) => string): unknown {
+  if (typeof value === "string") return mask(value);
+  if (Array.isArray(value)) return value.map((item) => maskDeep(item, mask));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, maskDeep(item, mask)]));
+  }
+  return value;
 }
 
 /**

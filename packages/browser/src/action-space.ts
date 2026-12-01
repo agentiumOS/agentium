@@ -1,4 +1,5 @@
-import type { BrowserAction, DomElement, SearchEngine } from "./types.js";
+import { isAxTextControl } from "./ax.js";
+import type { AxElement, BrowserAction, BrowserDialog, DomElement, SearchEngine } from "./types.js";
 
 export const DEFAULT_MAX_ACTION_CHOICES = 40;
 
@@ -42,9 +43,14 @@ export function isSearchResultsUrl(url: string): boolean {
   }
 }
 
-/** Bot-block / challenge pages (DDG 418, Google sorry, Cloudflare, …). */
+/**
+ * Bot-block / challenge pages (DDG 418, Google sorry, Cloudflare, …).
+ * Only the host and path are read: query strings carry these words for
+ * other reasons, such as `code_challenge=` on every OAuth login link.
+ */
 export function isBlockedPageUrl(url: string): boolean {
-  return /418\.html|\/sorry\/|captcha|challenge|cf-browser-verification/i.test(url);
+  const address = url.split(/[?#]/, 1)[0];
+  return /418\.html|\/sorry\/|captcha|challenge|cf-browser-verification/i.test(address);
 }
 
 export function isBotChallengeText(text: string): boolean {
@@ -73,7 +79,7 @@ export function looksLikeResultList(text: string): boolean {
 }
 
 /** Longest non-chrome link labels — search result titles, not "email us". */
-export function titlesFromElements(elements: DomElement[], max = 5): string {
+export function titlesFromElements(elements: Array<Pick<DomElement, "tag" | "role" | "label">>, max = 5): string {
   const seen = new Set<string>();
   const labels: string[] = [];
   for (const e of elements) {
@@ -90,6 +96,19 @@ export function titlesFromElements(elements: DomElement[], max = 5): string {
     .join("\n");
 }
 
+/**
+ * Reduce `WebSearchToolkit` output (`Title:` / `URL:` / `Snippet:` blocks)
+ * to one numbered `Title — URL` line per result. Text with no such blocks
+ * (for example "No results found.") is returned as is.
+ */
+export function searchResultLines(raw: string): string {
+  const lines: string[] = [];
+  for (const match of raw.matchAll(/^Title: (.*)\nURL: (\S+)/gm)) {
+    lines.push(`${lines.length + 1}. ${match[1].trim()} — ${match[2]}`);
+  }
+  return lines.length > 0 ? lines.join("\n") : raw.trim();
+}
+
 export const SERP_TITLE_SELECTORS = ["a.result__a", "a.result-link", "#links .result__a", "h2 a", "h3 a", "a > h3"];
 
 export function guessSearchQuery(task: string): string {
@@ -103,8 +122,12 @@ export function guessSearchQuery(task: string): string {
 
 /**
  * Closed action list for this frame: chrome (back, scroll, done, …) plus
- * `click_N` / `type_N` from the DOM snapshot. Used by the Jev planner and
- * as documentation of what `executeAction` can run without free-form JSON.
+ * `click_N` / `type_N` from the DOM snapshot and `click_ax_N` / `type_ax_N`
+ * from the accessibility snapshot. Used by the Jev planner and as
+ * documentation of what `executeAction` can run without free-form JSON.
+ *
+ * While a JavaScript dialog is open the page is frozen, so the list shrinks
+ * to answering it or giving up.
  */
 export function buildActionSpace(
   elements: DomElement[],
@@ -116,8 +139,25 @@ export function buildActionSpace(
     allowSearch?: boolean;
     allowDone?: boolean;
     allowWait?: boolean;
+    /** Controls from the accessibility snapshot. */
+    ax?: AxElement[];
+    /** The JavaScript dialog that is open, if any. */
+    dialog?: BrowserDialog | null;
   },
 ): ActionSpace {
+  const toAction = (label: string) => labelToAction(label);
+  if (opts?.dialog) {
+    const shown = `the ${opts.dialog.type} dialog "${opts.dialog.message}"`;
+    return {
+      criteria: {
+        dialog_accept: `Press OK on ${shown}`,
+        dialog_dismiss: `Press Cancel on ${shown}`,
+        fail: "Give up — the task cannot be completed",
+      },
+      toAction,
+    };
+  }
+
   const max = opts?.max ?? DEFAULT_MAX_ACTION_CHOICES;
   const criteria: Record<string, string> = {
     back: "Go to the previous page",
@@ -150,6 +190,16 @@ export function buildActionSpace(
     }
   }
 
+  // The cap is shared: DOM choices first, accessibility controls in what is left.
+  for (const e of (opts?.ax ?? []).slice(0, Math.max(0, max - slice.length))) {
+    if (e.disabled) continue;
+    const label = e.name || e.role;
+    criteria[`click_ax_${e.id}`] = `Click [ax${e.id}] ${e.role}: ${label}`;
+    if (isAxTextControl(e.role)) {
+      criteria[`type_ax_${e.id}`] = `Type into [ax${e.id}] ${label}`;
+    }
+  }
+
   for (const tab of tabs) {
     if (!tab.active) {
       criteria[`switch_tab_${tab.id}`] = `Switch to tab ${tab.id} (${tab.url || "blank"})`;
@@ -159,12 +209,7 @@ export function buildActionSpace(
     }
   }
 
-  return {
-    criteria,
-    toAction(label: string): BrowserAction | undefined {
-      return labelToAction(label);
-    },
-  };
+  return { criteria, toAction };
 }
 
 export function labelToAction(
@@ -180,7 +225,15 @@ export function labelToAction(
   if (label === "fail") return { action: "fail", reason: "Jev chose fail" };
   if (label === "search") return { action: "search", query: extras?.searchQuery ?? "" };
   if (label === "new_tab") return { action: "new_tab" };
+  if (label === "dialog_accept") return { action: "dialog", accept: true };
+  if (label === "dialog_dismiss") return { action: "dialog", accept: false };
   if (label === "none") return undefined;
+
+  const clickAx = /^click_ax_(\d+)$/.exec(label);
+  if (clickAx) return { action: "click", axId: Number(clickAx[1]) };
+
+  const typeAx = /^type_ax_(\d+)$/.exec(label);
+  if (typeAx) return { action: "type", axId: Number(typeAx[1]), text: extras?.typeText ?? "" };
 
   const click = /^click_(\d+)$/.exec(label);
   if (click) return { action: "click", index: Number(click[1]) };

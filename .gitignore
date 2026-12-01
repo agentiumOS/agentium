@@ -16,3 +16,7 @@ docs/
 nl-dashboard/
 demos-local/
 .DS_Store
+
+# Browser agent profiles (session cookies) and downloaded files
+.browser-profiles/
+browser-downloads/

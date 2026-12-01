@@ -11,8 +11,17 @@ const browser = vi.hoisted(() => ({
   getPageInfo: vi.fn(async () => ({ url: "https://example.test", title: "Fixture" })),
   listTabs: vi.fn(() => []),
   screenshot: vi.fn(async () => Buffer.alloc(0)),
+  captchaSignals: vi.fn(async () => ({ url: "https://example.test", text: "", frameUrls: [] })),
+  clickInFrame: vi.fn(async () => false),
+  clickFrameGridCell: vi.fn(async () => false),
+  screenshotFrame: vi.fn(async () => null),
   click: vi.fn(async () => {}),
   navigate: vi.fn(async () => {}),
+  pendingDialog: vi.fn(() => null),
+  untilDialog: vi.fn(async (work: Promise<unknown>) => ({ value: await work })),
+  dismissDialogs: vi.fn(async () => {}),
+  takeNotices: vi.fn(() => []),
+  takeDownloads: vi.fn(async () => []),
 }));
 vi.mock("../browser-provider.js", () => ({
   BrowserProvider: class {

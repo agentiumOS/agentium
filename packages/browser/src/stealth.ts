@@ -1,127 +1,90 @@
 import type { StealthConfig } from "./types.js";
 
-const REALISTIC_USER_AGENTS = [
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+// Stealth here means: run a real browser and let it tell the truth, minus the
+// few things that say "automated". Nothing is patched from page script. Bot
+// detectors look for exactly those patches (own properties on `navigator`,
+// functions that are no longer native, a user agent that disagrees with the
+// client hints), so a patched value is a louder signal than the value it hides.
+
+/** What the browser reports about itself with "Headless" taken out. Nothing else is changed. */
+export interface BrowserIdentity {
+  userAgent: string;
+  /**
+   * The browser's own client hints, in the shape of CDP's
+   * `Emulation.UserAgentMetadata`. Absent when the browser has no
+   * `navigator.userAgentData`.
+   */
+  metadata?: Record<string, unknown>;
+}
+
+/** Client hints a site can ask for beyond the default three. */
+const HIGH_ENTROPY_HINTS = [
+  "architecture",
+  "bitness",
+  "formFactors",
+  "fullVersionList",
+  "model",
+  "platformVersion",
+  "wow64",
 ];
 
-/** Pick a random realistic user-agent string. */
-export function pickUserAgent(): string {
-  return REALISTIC_USER_AGENTS[Math.floor(Math.random() * REALISTIC_USER_AGENTS.length)];
-}
+/** Page script that reads the user agent and client hints. The hints need a secure context. */
+export const READ_IDENTITY = `(async () => ({
+  userAgent: navigator.userAgent,
+  hints: navigator.userAgentData
+    ? await navigator.userAgentData.getHighEntropyValues(${JSON.stringify(HIGH_ENTROPY_HINTS)})
+    : null,
+}))()`;
 
 /**
- * JavaScript that runs inside every page to patch common bot-detection vectors.
- * Injected via Playwright's `context.addInitScript()`.
+ * The identity the same browser would report with a window. Returns null
+ * when the user agent does not say "Headless", so there is nothing to fix.
  */
-export function getStealthScript(): string {
-  return `
-    // ── navigator.webdriver ──────────────────────────────────────────
-    Object.defineProperty(navigator, 'webdriver', {
-      get: () => undefined,
-      configurable: true,
-    });
+export function headedIdentity(reported: {
+  userAgent: string;
+  hints: Record<string, unknown> | null;
+}): BrowserIdentity | null {
+  if (!reported.userAgent.includes("HeadlessChrome")) return null;
+  // Chrome reports only its major version; the headless shell reports all four parts.
+  const userAgent = reported.userAgent.replace(/HeadlessChrome\/(\d+)[\d.]*/, "Chrome/$1.0.0.0");
+  if (!reported.hints) return { userAgent };
+  // The headless shell also lists itself as a brand; Chromium with a window does not.
+  const withoutHeadless = (brands: unknown) =>
+    Array.isArray(brands) ? brands.filter((entry) => !/headless/i.test(String(entry?.brand))) : brands;
+  return {
+    userAgent,
+    metadata: {
+      ...reported.hints,
+      brands: withoutHeadless(reported.hints.brands),
+      fullVersionList: withoutHeadless(reported.hints.fullVersionList),
+    },
+  };
+}
 
-    // ── navigator.plugins — appear non-empty ─────────────────────────
-    Object.defineProperty(navigator, 'plugins', {
-      get: () => {
-        const plugins = [
-          { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-          { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai', description: '' },
-          { name: 'Native Client', filename: 'internal-nacl-plugin', description: '' },
-        ];
-        plugins.length = 3;
-        return plugins;
-      },
-      configurable: true,
-    });
+const DESKTOP_SCREENS = [
+  { width: 1920, height: 1080 },
+  { width: 2560, height: 1440 },
+  { width: 3840, height: 2160 },
+];
 
-    // ── navigator.languages ──────────────────────────────────────────
-    Object.defineProperty(navigator, 'languages', {
-      get: () => ['en-US', 'en'],
-      configurable: true,
-    });
+/** Height of the tab strip and toolbar a browser window puts above the page. */
+const WINDOW_FRAME_PX = 120;
 
-    // ── navigator.permissions.query — hide "denied" for notifications ─
-    const originalQuery = window.navigator.permissions.query.bind(window.navigator.permissions);
-    window.navigator.permissions.query = (params) => {
-      if (params.name === 'notifications') {
-        return Promise.resolve({ state: 'prompt', onchange: null });
-      }
-      return originalQuery(params);
-    };
-
-    // ── chrome runtime — make it look like a real Chrome ─────────────
-    if (!window.chrome) {
-      window.chrome = {};
-    }
-    if (!window.chrome.runtime) {
-      window.chrome.runtime = {
-        connect: () => {},
-        sendMessage: () => {},
-      };
-    }
-
-    // ── WebGL renderer — mask headless indicators ────────────────────
-    const getParameterOrig = WebGLRenderingContext.prototype.getParameter;
-    WebGLRenderingContext.prototype.getParameter = function(param) {
-      if (param === 37445) return 'Intel Inc.';
-      if (param === 37446) return 'Intel Iris OpenGL Engine';
-      return getParameterOrig.call(this, param);
-    };
-
-    // ── WebGL2 renderer ──────────────────────────────────────────────
-    if (typeof WebGL2RenderingContext !== 'undefined') {
-      const getParam2Orig = WebGL2RenderingContext.prototype.getParameter;
-      WebGL2RenderingContext.prototype.getParameter = function(param) {
-        if (param === 37445) return 'Intel Inc.';
-        if (param === 37446) return 'Intel Iris OpenGL Engine';
-        return getParam2Orig.call(this, param);
-      };
-    }
-
-    // ── Remove "cdc_" Playwright/ChromeDriver markers from new elements ─
-    // Only watches childList additions, NOT every attribute mutation —
-    // attributes:true subtree:true is O(every DOM write) on heavy SPAs
-    // like FreightOS and noticeably slows the page.
-    try {
-      const observer = new MutationObserver((mutations) => {
-        for (const mutation of mutations) {
-          for (const node of mutation.addedNodes) {
-            if (node && node.nodeType === 1) {
-              const el = node;
-              if (!el.attributes) continue;
-              for (const attr of [...el.attributes]) {
-                if (attr.name.startsWith('cdc_') || attr.name.startsWith('__playwright')) {
-                  el.removeAttribute(attr.name);
-                }
-              }
-            }
-          }
-        }
-      });
-      if (document.documentElement) {
-        observer.observe(document.documentElement, { childList: true, subtree: true });
-      }
-    } catch (_e) { /* never break the page over a stealth patch */ }
-
-    // NOTE on iframe.contentWindow:
-    //   We deliberately do NOT override HTMLIFrameElement.prototype.contentWindow.
-    //   An earlier version returned the parent window, which breaks legitimate
-    //   page JS on any site that uses iframes (checkout widgets, embedded
-    //   videos, A/B test scripts, analytics). The "anti-detection" value was
-    //   minimal — modern detectors don't rely on that property anyway — and
-    //   the breakage caused pages to fail to boot, leaving font-test residue
-    //   on screen.
-  `;
+/**
+ * A common desktop screen the viewport fits on with room for the browser's
+ * own frame. Playwright otherwise reports a screen exactly the size of the
+ * viewport, which no desktop has.
+ */
+export function screenFor(viewport: { width: number; height: number }): { width: number; height: number } {
+  const fits = DESKTOP_SCREENS.find(
+    (screen) => viewport.width <= screen.width && viewport.height + WINDOW_FRAME_PX <= screen.height,
+  );
+  return fits ?? viewport;
 }
 
 /**
- * Build Playwright context options from a StealthConfig.
+ * Build Playwright context options from a StealthConfig. Locale, timezone
+ * and user agent are left to the browser unless the config names them.
  */
 export function buildStealthContextOpts(
   config: StealthConfig,
@@ -129,9 +92,7 @@ export function buildStealthContextOpts(
 ): Record<string, unknown> {
   const opts: Record<string, unknown> = {
     viewport,
-    userAgent: config.userAgent ?? pickUserAgent(),
-    locale: config.locale ?? "en-US",
-    timezoneId: config.timezone ?? "America/New_York",
+    screen: config.screen ?? screenFor(viewport),
     colorScheme: "light" as const,
     // Default to 1 — matches the most common real-user setup and avoids
     // visual zoom/stretch in headed mode on non-Retina displays (the host
@@ -142,6 +103,10 @@ export function buildStealthContextOpts(
     javaScriptEnabled: true,
     ignoreHTTPSErrors: config.ignoreHTTPSErrors ?? false,
   };
+
+  if (config.userAgent) opts.userAgent = config.userAgent;
+  if (config.locale) opts.locale = config.locale;
+  if (config.timezone) opts.timezoneId = config.timezone;
 
   if (config.geolocation) {
     opts.geolocation = config.geolocation;
@@ -159,6 +124,7 @@ export function buildStealthLaunchArgs(config: StealthConfig): {
   proxy?: { server: string; username?: string; password?: string };
 } {
   const args = [
+    // Makes `navigator.webdriver` false, as in a browser nobody is driving.
     "--disable-blink-features=AutomationControlled",
     "--disable-infobars",
     "--disable-dev-shm-usage",
@@ -169,6 +135,9 @@ export function buildStealthLaunchArgs(config: StealthConfig): {
   const proxy = config.proxy
     ? { server: config.proxy.server, username: config.proxy.username, password: config.proxy.password }
     : undefined;
+
+  // WebRTC opens UDP sockets that bypass an HTTP proxy and expose the machine's own address.
+  if (proxy) args.push("--webrtc-ip-handling-policy=disable_non_proxied_udp");
 
   return { args, proxy };
 }
