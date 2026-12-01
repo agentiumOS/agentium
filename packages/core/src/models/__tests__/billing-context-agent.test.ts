@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Agent } from "../../agent/agent.js";
 import { CostTracker } from "../../cost/cost-tracker.js";
 import type { ModelProvider } from "../provider.js";
@@ -96,6 +96,13 @@ const providers: Array<{
 ];
 
 describe("native Agent billing context", () => {
+  // These tests price against the built-in catalog, which refuses to price after its validUntil.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-11-01T00:00:00.000Z") });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
   it.each(["generate", "stream"])("retains requested and returned Google models through Agent %s", async (mode) => {
     native.googleStream.mockResolvedValue(
       (async function* () {
