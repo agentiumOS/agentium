@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [4.13.1] - 2026-12-02
+
+4.13.0 reached npm only as `@agentium/core`; its publication stopped before the other nine packages. 4.13.1 publishes all ten packages and contains everything listed under 4.13.0, plus the fix below. Use 4.13.1 for every package.
 
 ### Fixed
 - **`createHarness` no longer keeps every run's session in memory.** A run without `sessionId` used to leave its history in the default in-memory store and its session resources open until the process exited, so a long-running server grew without bound. The generated session's history is now deleted and its session resources are closed when the run ends. Its artifacts stay readable with `result.sessionId` until `deleteSession`.
