@@ -7,6 +7,7 @@ import {
   type ExecutionDriver,
   type HarnessDefinition,
   type HarnessGrants,
+  type HarnessIdentity,
   type HarnessResult,
   HarnessRuntime,
   type HarnessRuntimeConfig,
@@ -33,12 +34,17 @@ export interface HarnessOptions extends Omit<HarnessRuntimeConfig, "driver" | "d
 export interface HarnessRunOptions extends Omit<HarnessStartOptions, "identity" | "sessionId"> {
   /** Required with a custom session store; a local identity is used with the in-memory default. */
   identity?: HarnessStartOptions["identity"];
-  /** Omit for a fresh single-run session. */
+  /** Omit for a fresh session that is forgotten when the run ends: its history and session
+   * resources are released. Its artifacts stay readable until `deleteSession(result.sessionId)`. */
   sessionId?: string;
 }
 export interface Harness {
   run(input: MessageContent, options?: HarnessRunOptions): Promise<HarnessResult>;
   start(input: MessageContent, options?: HarnessRunOptions): RunHandle;
+  /** Forget a session: delete its history, close its session resources and drop its artifacts.
+   * Rejects with `HarnessSessionConflict` while a run is using it. Returns the IDs of resources
+   * whose disposal failed. */
+  deleteSession(sessionId: string, options?: { identity?: HarnessIdentity }): Promise<readonly string[]>;
   /** The underlying runtime, for artifacts, archived history and resources. */
   readonly runtime: HarnessRuntime;
 }
@@ -70,14 +76,39 @@ export function createHarness(options: HarnessOptions): Harness {
       ...(grants?.requiredToolIds ? { requiredToolIds: grants.requiredToolIds } : {}),
     },
   });
-  const start = (input: MessageContent, run: HarnessRunOptions = {}): RunHandle => {
-    if (!run.identity && config.sessionStore)
+  const identityFor = (identity: HarnessIdentity | undefined): HarnessIdentity => {
+    if (!identity && config.sessionStore)
       throw new Error("A verified identity is required with a custom session store");
-    return runtime.start(input, {
-      ...run,
-      identity: run.identity ?? LOCAL_IDENTITY,
-      sessionId: run.sessionId ?? randomUUID(),
-    });
+    return identity ?? LOCAL_IDENTITY;
   };
-  return { runtime, start, run: (input, run) => start(input, run).result() };
+  const launch = (input: MessageContent, run: HarnessRunOptions) => {
+    const identity = identityFor(run.identity);
+    const sessionId = run.sessionId ?? randomUUID();
+    const handle = runtime.start(input, { ...run, identity, sessionId });
+    if (run.sessionId !== undefined) return { handle, forgotten: Promise.resolve() };
+    // Nobody can continue a generated session, so release its history and resources once the run
+    // ends. Artifacts are kept: a large output is only readable through them.
+    const forget = async () => {
+      await runtime.sessions.delete?.(identity, sessionId);
+      await runtime.resources.closeSession(identity, sessionId);
+    };
+    return {
+      handle,
+      forgotten: handle
+        .result()
+        .then(forget, forget)
+        .catch(() => undefined),
+    };
+  };
+  return {
+    runtime,
+    start: (input, run = {}) => launch(input, run).handle,
+    run: async (input, run = {}) => {
+      const { handle, forgotten } = launch(input, run);
+      const result = await handle.result();
+      await forgotten;
+      return result;
+    },
+    deleteSession: async (sessionId, options = {}) => runtime.deleteSession(identityFor(options.identity), sessionId),
+  };
 }

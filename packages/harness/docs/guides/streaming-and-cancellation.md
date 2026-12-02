@@ -56,7 +56,7 @@ Every event has a `sequence` cursor, `runId`, `sessionId`, `timestamp` and a typ
 
 **Reconnecting.** Closing an event iterator closes only that viewer; the run continues. Concurrent iterator reads are ordered. The default event history retains 256 events (`eventCapacity` changes it). Reconnect with `handle.events({ after: lastSequence })`; a cursor older than the retained window throws `HarnessEventGapError`, whose `earliestCursor` tells you where history resumes. After a gap, `handle.pendingInput` still returns any open question.
 
-**Large outputs.** Large terminal outputs and public messages become scoped artifact references. Retrieve them with `harness.runtime.getArtifact(identity, sessionId, artifactId)`. Artifacts, like events, are in memory and non-durable.
+**Large outputs.** Large terminal outputs and public messages become scoped artifact references. Retrieve them with `harness.runtime.getArtifact(identity, sessionId, artifactId)`. Artifacts, like events, are in memory and non-durable. They are kept until `deleteSession` for that session, including for a session `createHarness` generated.
 
 **Live budget.** `handle.budget` is a snapshot of tokens, model calls and tool calls (limit, used, reserved, remaining). See [Budgets and resources](../reference/budgets-and-resources.md).
 

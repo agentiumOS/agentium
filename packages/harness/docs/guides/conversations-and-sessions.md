@@ -1,6 +1,6 @@
 # Conversations and sessions
 
-A session is one conversation. Runs that share an identity and a `sessionId` continue the same history. Omit `sessionId` and each run starts a fresh, single-run session.
+A session is one conversation. Runs that share an identity and a `sessionId` continue the same history. Omit `sessionId` and each run starts a fresh session that is forgotten when the run ends.
 
 ```ts
 import { createHarness } from "@agentium/harness";
@@ -26,7 +26,7 @@ try {
 
 ## Options that matter
 
-**`sessionId`** (per run). Reuse it to continue a conversation. Without it, `createHarness` generates a new ID for every run, so nothing carries over.
+**`sessionId`** (per run). Reuse it to continue a conversation. Without it, `createHarness` generates a new ID for every run, so nothing carries over, and forgets that session when the run ends: its history is deleted and its session resources are closed. Its artifacts stay readable with `result.sessionId` until you call `harness.deleteSession(result.sessionId)`.
 
 **`identity`** (per run). Sessions are scoped by tenant, user and session ID: the same `sessionId` under another identity is a different conversation. Without `identity`, `createHarness` uses a fixed local identity, which suits a single-user process. Pass a verified identity as soon as more than one person uses the harness; see [Multi-tenant and persistence](multi-tenant-and-persistence.md).
 
@@ -45,6 +45,22 @@ await shared.close(); // The borrowed Agent stays yours.
 ```
 
 A definition with Agent defaults or limits is rejected for a borrowed Agent: choose one configuration owner. Abilities, grants, budgets and policies still apply to a borrowed Agent.
+
+## Ending a conversation
+
+The default store keeps a named session in memory until the process exits. When a conversation is over, delete it:
+
+```ts
+import { createHarness } from "@agentium/harness";
+
+const harness = createHarness({ agent: { name: "assistant", model } });
+const user = { tenantId: "acme", userId: "user-7" };
+await harness.run("Hello", { identity: user, sessionId: "chat-44" });
+const failed = await harness.deleteSession("chat-44", { identity: user });
+if (failed.length) console.warn("Resources that failed to close:", failed);
+```
+
+`deleteSession` deletes the history, closes the session's resources and drops its artifacts. It rejects with `HarnessSessionConflict` while a run is using the session. A custom session store supports it by implementing the optional `delete(identity, sessionId)` method; without it, only resources and artifacts are released. `HarnessRuntime` has the same method as `runtime.deleteSession(identity, sessionId)`.
 
 ## Where history lives
 

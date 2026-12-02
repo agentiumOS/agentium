@@ -32,6 +32,9 @@ export class HarnessSessionConflict extends Error {
 export interface HarnessSessionStore {
   readonly guarantees: { durable: boolean; compareAndSwap: boolean; singleWriter: "process" | "distributed" };
   acquire(identity: HarnessIdentity, sessionId: string): Promise<HarnessSessionLease>;
+  /** Optional. Remove a session's stored snapshot. Must reject with `HarnessSessionConflict` while
+   * the session is leased. Used by `HarnessRuntime.deleteSession` and for sessions `createHarness` generates. */
+  delete?(identity: HarnessIdentity, sessionId: string): void | Promise<void>;
 }
 export function harnessSessionKey(identity: HarnessIdentity, sessionId: string): string {
   return JSON.stringify([identity.tenantId, identity.userId, sessionId]);
@@ -66,6 +69,11 @@ export class InMemoryHarnessSessionStore implements HarnessSessionStore {
         }
       },
     };
+  }
+  delete(identity: HarnessIdentity, sessionId: string): void {
+    const key = harnessSessionKey(identity, sessionId);
+    if (this.active.has(key)) throw new HarnessSessionConflict();
+    this.records.delete(key);
   }
   /** Imported display-only transcripts are readable but never represented as complete replay state. */
   importLegacy(identity: HarnessIdentity, sessionId: string, history: ChatMessage[]): void {

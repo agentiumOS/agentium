@@ -48,7 +48,7 @@ Add only what you need:
 | Check the answer before accepting it | `completionPolicy` with `budgets.maxRevisions` | [Completion checks](docs/guides/completion-checks.md) |
 | Serve several tenants or persist sessions | `sessionStore`, with `identity: { tenantId, userId }` on each run | [Multi-tenant](docs/guides/multi-tenant-and-persistence.md) |
 
-Defaults: tools on the agent, in `tools` and in abilities are granted; the `main` model role is granted; ability requirements are treated as provided; and each run uses a local identity and a fresh in-memory session unless you pass `identity` or `sessionId`. A custom `sessionStore` requires a verified `identity` on every run. `createHarness` accepts every `HarnessRuntime` option and exposes the runtime as `harness.runtime`.
+Defaults: tools on the agent, in `tools` and in abilities are granted; the `main` model role is granted; ability requirements are treated as provided; and each run uses a local identity and a fresh in-memory session, forgotten when the run ends, unless you pass `identity` or `sessionId`. Call `harness.deleteSession(sessionId)` when a named conversation is over. A custom `sessionStore` requires a verified `identity` on every run. `createHarness` accepts every `HarnessRuntime` option and exposes the runtime as `harness.runtime`.
 
 ## Five concepts
 

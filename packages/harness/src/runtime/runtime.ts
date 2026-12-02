@@ -464,6 +464,16 @@ export class HarnessRuntime {
   run(input: MessageContent, options: HarnessStartOptions): Promise<HarnessResult> {
     return this.start(input, options).result();
   }
+  /** Forget a session: delete its snapshot when the store supports `delete`, close its session
+   * resources and drop its artifacts. Rejects with `HarnessSessionConflict` while a run holds it.
+   * Returns the IDs of resources whose disposal failed. */
+  async deleteSession(identity: HarnessIdentity, sessionId: string): Promise<readonly string[]> {
+    await this.sessions.delete?.(identity, sessionId);
+    const failures = await this.resources.closeSession(identity, sessionId);
+    const owner = harnessSessionKey(identity, sessionId);
+    for (const [id, entry] of this.artifacts) if (entry.owner === owner) this.artifacts.delete(id);
+    return failures;
+  }
   /** @deprecated Use `start(input, options).events()`, which also exposes cancel, reply and result. */
   stream(input: MessageContent, options: HarnessStartOptions): AsyncGenerator<HarnessEvent> {
     return this.start(input, options).events();

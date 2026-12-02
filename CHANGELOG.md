@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **`createHarness` no longer keeps every run's session in memory.** A run without `sessionId` used to leave its history in the default in-memory store and its session resources open until the process exited, so a long-running server grew without bound. The generated session's history is now deleted and its session resources are closed when the run ends. Its artifacts stay readable with `result.sessionId` until `deleteSession`.
+
+### Added
+- **`harness.deleteSession(sessionId, { identity })` and `HarnessRuntime.deleteSession(identity, sessionId)`** forget a session: they delete its history, close its session resources and drop its artifacts, and reject with `HarnessSessionConflict` while a run is using it.
+- **`InMemoryHarnessSessionStore.delete(identity, sessionId)`**, and an optional `delete` method on `HarnessSessionStore` that custom stores can implement.
+
 ## [4.13.0] - 2026-12-02
 
 ### Added

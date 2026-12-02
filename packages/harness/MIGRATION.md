@@ -34,7 +34,7 @@ const harness = createHarness({
 const result = await harness.run("Read record 42");
 ```
 
-`createHarness` grants the agent's tools, the tools in `tools` and the tools in abilities, plus the `main` model role; pass `grants` to narrow. It treats ability requirements as provided; pass `requirements` to be strict. Omitted `identity` and `sessionId` become a local identity and a fresh session; keep passing both for multi-user or multi-turn use. With a custom `sessionStore`, `identity` is required on every run. Every other `HarnessRuntime` option is accepted unchanged, and `harness.runtime` is the runtime. For a workflow, team or custom driver, pass `driver` instead of `agent`.
+`createHarness` grants the agent's tools, the tools in `tools` and the tools in abilities, plus the `main` model role; pass `grants` to narrow. It treats ability requirements as provided; pass `requirements` to be strict. Omitted `identity` and `sessionId` become a local identity and a fresh session that is forgotten when the run ends (since 4.13.1); keep passing both for multi-user or multi-turn use, and call `harness.deleteSession(sessionId)` when a conversation is over. With a custom `sessionStore`, `identity` is required on every run. Every other `HarnessRuntime` option is accepted unchanged, and `harness.runtime` is the runtime. For a workflow, team or custom driver, pass `driver` instead of `agent`.
 
 ### defineAbility for fixed tools → ability
 
