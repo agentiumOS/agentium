@@ -1,6 +1,6 @@
 import type { ContextPolicy } from "./context-policy.js";
 import type { CompletionPolicy, StepController } from "./controller.js";
-import type { ExecutionDriver } from "./driver.js";
+import type { ExecutionDriver } from "./runtime.js";
 import type { HarnessDefinition } from "./types.js";
 
 export interface HarnessRegistryReference {

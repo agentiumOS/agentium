@@ -11,6 +11,7 @@ import type {
   PlanValidationLimits,
   ValidatedExecutionPlan,
 } from "./graph-contracts.js";
+import { canonicalJSONText, copyStrictJSON } from "./json.js";
 
 const unsafeKeys = new Set(["__proto__", "prototype", "constructor"]);
 const jsonSchema: z.ZodType<DurableJSON> = z.lazy(() =>
@@ -66,58 +67,16 @@ function positiveInteger(value: unknown, label: string, zero = false): void {
 function isJSONObject(value: DurableJSON): value is Record<string, DurableJSON> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
-/** Reject accessors and cycles before JSON/schema traversal can invoke untrusted data. */
-function copyJSON(value: unknown, maxDepth: number, depth = 0, active = new Set<object>()): DurableJSON {
-  if (depth > maxDepth) throw new ExecutionPlanValidationError(`Execution JSON exceeds depth ${maxDepth}`);
-  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (!value || typeof value !== "object" || active.has(value))
-    throw new ExecutionPlanValidationError("Execution plans require finite, nonrecursive JSON data");
-  if (!Array.isArray(value) && ![Object.prototype, null].includes(Object.getPrototypeOf(value)))
-    throw new ExecutionPlanValidationError("Execution plans require plain JSON objects");
-  active.add(value);
-  try {
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    if (Object.getOwnPropertySymbols(value).length)
-      throw new ExecutionPlanValidationError("JSON symbols are unsupported");
-    if (Array.isArray(value)) {
-      const result: DurableJSON[] = [];
-      for (let index = 0; index < value.length; index++) {
-        const entry = descriptors[String(index)];
-        if (!entry || !("value" in entry))
-          throw new ExecutionPlanValidationError("Sparse/accessor JSON arrays are unsupported");
-        result.push(copyJSON(entry.value, maxDepth, depth + 1, active));
-      }
-      if (Object.keys(descriptors).some((key) => key !== "length" && !/^(0|[1-9]\d*)$/.test(key)))
-        throw new ExecutionPlanValidationError("JSON arrays cannot have named properties");
-      return result;
-    }
-    const result: Record<string, DurableJSON> = {};
-    for (const [key, entry] of Object.entries(descriptors)) {
-      if (unsafeKeys.has(key) || !("value" in entry) || !entry.enumerable)
-        throw new ExecutionPlanValidationError("Unsafe JSON key or property descriptor");
-      result[key] = copyJSON(entry.value, maxDepth, depth + 1, active);
-    }
-    return result;
-  } finally {
-    active.delete(value);
-  }
-}
-function canonical(value: DurableJSON): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (isJSONObject(value))
-    return `{${Object.keys(value)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
-      .join(",")}}`;
-  return JSON.stringify(value);
-}
+const copyJSON = (value: unknown, maxDepth: number): DurableJSON =>
+  copyStrictJSON(value, maxDepth, (message) => {
+    throw new ExecutionPlanValidationError(message);
+  });
 function digest(value: DurableJSON): string {
-  return `sha256:${createHash("sha256").update(canonical(value)).digest("hex")}`;
+  return `sha256:${createHash("sha256").update(canonicalJSONText(value)).digest("hex")}`;
 }
 function sameHostData(left: unknown, right: unknown): boolean {
   if (left === undefined || right === undefined) return left === right;
-  return canonical(copyJSON(left, 64)) === canonical(copyJSON(right, 64));
+  return canonicalJSONText(copyJSON(left, 64)) === canonicalJSONText(copyJSON(right, 64));
 }
 function sandboxDescriptor(value: unknown): DurableJSON {
   if (value === undefined) return false;
@@ -337,7 +296,7 @@ function readPlan(value: unknown, limits: PlanValidationLimits): ExecutionPlan {
   positiveInteger(limits.maxDepth, "maxDepth");
   positiveInteger(limits.maxBytes, "maxBytes");
   const json = copyJSON(value, limits.maxDepth);
-  if (Buffer.byteLength(canonical(json)) > limits.maxBytes)
+  if (Buffer.byteLength(canonicalJSONText(json)) > limits.maxBytes)
     throw new ExecutionPlanValidationError("Execution proposal byte limit exceeded");
   const parsed = planSchema.safeParse(json);
   if (!parsed.success) throw new ExecutionPlanValidationError("Invalid execution proposal", { cause: parsed.error });

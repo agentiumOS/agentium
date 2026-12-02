@@ -9,10 +9,8 @@ import {
   type ToolCallResult,
 } from "@agentium/core";
 import { z } from "zod/v3";
+import { durableJSON, jsonValueSchema, omitUndefined } from "./json.js";
 
-const jsonSchema: z.ZodType<DurableJSON> = z.lazy(() =>
-  z.union([z.null(), z.boolean(), z.number().finite(), z.string(), z.array(jsonSchema), z.record(jsonSchema)]),
-);
 const identifier = z.string().trim().min(1).max(512);
 const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const boundarySchema = z.discriminatedUnion("type", [
@@ -22,10 +20,10 @@ const boundarySchema = z.discriminatedUnion("type", [
       providerId: identifier,
       modelId: identifier,
       requestDigest: digest,
-      output: jsonSchema,
+      output: jsonValueSchema,
     })
     .strict(),
-  z.object({ type: z.literal("tools.settled"), results: z.array(jsonSchema).min(1) }).strict(),
+  z.object({ type: z.literal("tools.settled"), results: z.array(jsonValueSchema).min(1) }).strict(),
 ]);
 const stateSchema = z
   .object({
@@ -34,7 +32,7 @@ const stateSchema = z
     adapterVersion: identifier,
     configurationDigest: digest,
     scopeDigest: digest,
-    initialState: jsonSchema,
+    initialState: jsonValueSchema,
     initialStateDigest: digest,
     records: z.array(
       z
@@ -43,7 +41,7 @@ const stateSchema = z
           boundary: boundarySchema,
           boundaryDigest: digest,
           previousStateDigest: digest,
-          state: jsonSchema,
+          state: jsonValueSchema,
           stateDigest: digest,
         })
         .strict(),
@@ -97,26 +95,6 @@ function frozen<T>(value: T): T {
   return value;
 }
 
-/** Validate before cloning: class instances, Maps/Sets, undefined and nonfinite
- * numbers must not silently disappear from a recovery checkpoint. */
-function portable(value: unknown): DurableJSON {
-  const encoded = durableCanonical(value);
-  return jsonSchema.parse(JSON.parse(encoded));
-}
-
-// Native SDK values have optional object properties. Omit those absences while
-// rejecting class instances and undefined array elements through portable().
-function defined(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(defined);
-  if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype)
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([, item]) => item !== undefined)
-        .map(([key, item]) => [key, defined(item)]),
-    );
-  return value;
-}
-
 /** Internal normalization at the native port; provider raw responses and API
  * credentials are deliberately excluded from the application-state journal. */
 export function modelRecoveryBoundary(
@@ -130,9 +108,9 @@ export function modelRecoveryBoundary(
     type: "model.settled",
     providerId: provider.providerId,
     modelId: provider.modelId,
-    requestDigest: durableDigest(defined({ messages, options: requestOptions })),
-    output: portable(
-      defined({
+    requestDigest: durableDigest(omitUndefined({ messages, options: requestOptions })),
+    output: durableJSON(
+      omitUndefined({
         message: response.message,
         usage: response.usage,
         finishReason: response.finishReason,
@@ -144,7 +122,7 @@ export function modelRecoveryBoundary(
 }
 
 export function toolsRecoveryBoundary(results: readonly ToolCallResult[]): HarnessRecoveryBoundary {
-  return { type: "tools.settled", results: results.map((result) => portable(defined(result))) };
+  return { type: "tools.settled", results: results.map((result) => durableJSON(omitUndefined(result))) };
 }
 
 /** Creates one causal cursor for one native execution attempt. On restoration,
@@ -174,7 +152,7 @@ export function createHarnessRecoveryLifecycle(options: HarnessRecoveryLifecycle
     .positive()
     .max(Number.MAX_SAFE_INTEGER)
     .parse(options.maxRecords ?? 1_000);
-  let retained = options.state === undefined ? undefined : stateSchema.parse(portable(options.state));
+  let retained = options.state === undefined ? undefined : stateSchema.parse(durableJSON(options.state));
   let current: DurableJSON = null;
   let cursor = 0;
   let initialized = false;
@@ -225,7 +203,7 @@ export function createHarnessRecoveryLifecycle(options: HarnessRecoveryLifecycle
       enqueue(async () => {
         if (initialized) throw new HarnessRecoveryLifecycleError("Recovery lifecycle already initialized");
         if (!retained) {
-          const initialState = portable(await adapter.captureInitialState());
+          const initialState = durableJSON(await adapter.captureInitialState());
           const candidate = { ...identity, initialState, initialStateDigest: durableDigest(initialState), records: [] };
           validate(candidate);
           await persist(frozen(structuredClone(candidate)));
@@ -237,7 +215,7 @@ export function createHarnessRecoveryLifecycle(options: HarnessRecoveryLifecycle
       }),
     settle: (input: HarnessRecoveryBoundary) => {
       // Copy at invocation, before another asynchronous operation can mutate it.
-      const boundary = boundarySchema.parse(portable(input));
+      const boundary = boundarySchema.parse(durableJSON(input));
       return enqueue(async () => {
         if (!initialized || !retained) throw new HarnessRecoveryLifecycleError("Recovery lifecycle is not initialized");
         const previous = retained.records[cursor];
@@ -246,7 +224,7 @@ export function createHarnessRecoveryLifecycle(options: HarnessRecoveryLifecycle
             throw new HarnessRecoveryLifecycleError("Recovery boundary differs from the retained causal sequence");
           current = structuredClone(previous.state);
         } else {
-          const state = portable(
+          const state = durableJSON(
             await adapter.reduce(frozen(structuredClone(current)), frozen(structuredClone(boundary))),
           );
           const record = {

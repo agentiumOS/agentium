@@ -1,6 +1,6 @@
 import { EventBus, type ModelProvider } from "@agentium/core";
 import { expect, it } from "vitest";
-import { type ExecutionDriver, HarnessRuntime } from "../driver.js";
+import { type ExecutionDriver, HarnessRuntime } from "../runtime.js";
 
 const provider: ModelProvider = {
   providerId: "fixture",

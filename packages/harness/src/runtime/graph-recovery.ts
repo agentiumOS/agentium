@@ -21,8 +21,9 @@ import {
   type ToolResult,
 } from "@agentium/core";
 import { z } from "zod/v3";
-import { type HarnessExecutionServices, HarnessUnsupportedError } from "./driver.js";
 import type { GraphBinding, GraphToolBinding } from "./graph-contracts.js";
+import { copyStrictJSON } from "./json.js";
+import { type HarnessExecutionServices, HarnessUnsupportedError } from "./runtime.js";
 
 /** Host-only bindings. Provider handles and executable callbacks never enter the journal. */
 export interface GraphRecoveryPorts {
@@ -34,39 +35,7 @@ function invalid(message: string): never {
   throw new DurableGraphJournalError(message);
 }
 
-/** Copy finite data without invoking getters, accepting exotic objects or dropping undefined. */
-function json(value: unknown, ancestors = new Set<object>(), depth = 0): DurableJSON {
-  if (depth > 128) return invalid("Graph evidence exceeds the supported JSON depth");
-  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value !== "object" || !value) return invalid("Graph evidence requires finite JSON");
-  if (ancestors.has(value)) return invalid("Graph evidence cannot contain circular values");
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  if (Object.getOwnPropertySymbols(value).length) return invalid("Graph evidence cannot contain symbol fields");
-  ancestors.add(value);
-  try {
-    if (Array.isArray(value)) {
-      if (Object.keys(descriptors).some((key) => key !== "length" && !/^(0|[1-9]\d*)$/.test(key)))
-        return invalid("Graph arrays cannot contain extra fields");
-      return Array.from({ length: value.length }, (_, index) => {
-        const descriptor = descriptors[index];
-        if (!descriptor || !("value" in descriptor)) return invalid("Graph arrays require concrete JSON values");
-        return json(descriptor.value, ancestors, depth + 1);
-      });
-    }
-    if (![Object.prototype, null].includes(Object.getPrototypeOf(value)))
-      return invalid("Graph evidence cannot contain host objects");
-    const output: Record<string, DurableJSON> = {};
-    for (const [key, descriptor] of Object.entries(descriptors)) {
-      if (["__proto__", "constructor", "prototype"].includes(key) || !("value" in descriptor) || !descriptor.enumerable)
-        return invalid("Graph evidence contains an unsafe field");
-      output[key] = json(descriptor.value, ancestors, depth + 1);
-    }
-    return output;
-  } finally {
-    ancestors.delete(value);
-  }
-}
+const json = (value: unknown): DurableJSON => copyStrictJSON(value, 128, invalid);
 function jsonObject(value: unknown): Record<string, DurableJSON> {
   const copied = json(value);
   if (!copied || typeof copied !== "object" || Array.isArray(copied)) return invalid("Expected a JSON object");

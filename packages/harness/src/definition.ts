@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import type { RunContext } from "@agentium/core";
-import type { AbilityBinding } from "./runtime/index.js";
+import type { RunContext, ToolDef } from "@agentium/core";
+import type { AbilityBinding, HarnessContextSource, HarnessMiddleware, PromptFragment } from "./runtime/index.js";
 import {
+  type AbilityDescription,
   type AbilityFactory,
   createHarnessDefinition,
   describeHarnessDefinition,
@@ -13,17 +14,14 @@ import {
   loadHarnessManifest,
 } from "./runtime/index.js";
 
-export interface AbilityDescription {
-  toolNames: readonly string[];
-  requirements: readonly string[];
-  runtimeDependent?: boolean;
-}
+export type { AbilityDescription };
 
 export interface AbilityDefinition<Options> {
   type: string;
   version?: number;
-  /** Pure validation/snapshotting. Preserve caller-owned service references; never freeze clients. */
-  validate: (options: Options) => Options;
+  /** Pure validation/snapshotting. Preserve caller-owned service references; never freeze clients.
+   * Omit to accept options as given. */
+  validate?: (options: Options) => Options;
   describe: (options: Options) => AbilityDescription;
   bind: (options: Options, ctx: RunContext) => AbilityBinding | Promise<AbilityBinding>;
   /** Explicit trusted mapping. Omit for local callbacks/services that cannot be serialized. */
@@ -70,6 +68,7 @@ export function defineAbility<Options>(definition: AbilityDefinition<Options>): 
   const version = definition.version ?? 1;
   if (!Number.isSafeInteger(version) || version < 1) throw new Error("Ability version must be a positive integer");
   const validate = (options: Options): Options => {
+    if (!definition.validate) return options;
     try {
       return definition.validate(options);
     } catch {
@@ -127,3 +126,39 @@ export const exportManifest = exportHarnessManifest;
 export const loadManifest = loadHarnessManifest;
 
 export const hashManifest = hashHarnessManifest;
+
+export interface AbilityParts {
+  /** Stable instance ID, used by extendHarness `disable` and `replaceAbilities`. */
+  id: string;
+  tools?: readonly ToolDef[];
+  /** Source data fetched at run start; always presented to the model as data, never instructions. */
+  context?: readonly HarnessContextSource[];
+  middleware?: readonly HarnessMiddleware[];
+  /** Host-authored instructions added as system messages. */
+  prompts?: readonly PromptFragment[];
+  /** Host capabilities this ability needs, such as "filesystem:read". */
+  requirements?: readonly string[];
+}
+const staticAbility = defineAbility<AbilityParts>({
+  type: "agentium/ability",
+  validate: (parts) => {
+    if (!parts || typeof parts.id !== "string" || !parts.id) throw new Error("Ability id is required");
+    if (parts.tools?.some((tool) => !tool || typeof tool.name !== "string" || typeof tool.execute !== "function"))
+      throw new Error("Ability tools must be ToolDefs");
+    return parts;
+  },
+  describe: (parts) => ({
+    toolNames: (parts.tools ?? []).map((tool) => tool.name),
+    requirements: parts.requirements ?? [],
+  }),
+  bind: async (parts) => ({
+    tools: [...(parts.tools ?? [])],
+    contextSources: [...(parts.context ?? [])],
+    middleware: [...(parts.middleware ?? [])],
+    promptFragments: [...(parts.prompts ?? [])],
+  }),
+});
+/** A fixed bundle of tools, context, middleware and prompts. Use defineAbility for options. */
+export function ability(parts: AbilityParts): LocalAbilityUse {
+  return staticAbility(parts, { instanceId: parts?.id });
+}

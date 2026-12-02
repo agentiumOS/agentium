@@ -8,8 +8,8 @@ import {
 } from "@agentium/core";
 import { afterEach, expect, it, vi } from "vitest";
 import { currentSessionRecallPolicy, incrementalTaskSummaryPolicy } from "../../continuity-policies.js";
-import { type ExecutionDriver, HarnessRuntime, type HarnessRuntimeConfig } from "../driver.js";
 import type { RecallBudget, RecallPolicy, RecallResult } from "../recall.js";
+import { type ExecutionDriver, HarnessRuntime, type HarnessRuntimeConfig } from "../runtime.js";
 import { InMemoryHarnessSessionStore } from "../session-bindings.js";
 import { continuityBudget, continuityScope, createContinuityFixture } from "./fixtures/continuity-fixture.js";
 

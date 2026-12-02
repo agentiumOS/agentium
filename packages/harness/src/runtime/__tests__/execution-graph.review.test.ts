@@ -6,9 +6,9 @@ import {
 } from "@agentium/core";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { type ExecutionDriver, HarnessRuntime } from "../driver.js";
 import { ExecutionGraphRuntime, type ExecutionGraphRuntimeOptions } from "../execution-graph.js";
 import type { ExecutionGraphProgram, ExecutionPlan, GraphBinding, GraphToolBinding } from "../graph-contracts.js";
+import { type ExecutionDriver, HarnessRuntime } from "../runtime.js";
 
 const identity = { tenantId: "tenant", actorId: "actor", sessionId: "session", runId: "run", rootRunId: "run" };
 const key = { tenantId: "tenant", taskId: "review" };

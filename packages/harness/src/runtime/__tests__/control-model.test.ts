@@ -1,6 +1,6 @@
 import type { ChatMessage, ModelProvider, ModelResponse } from "@agentium/core";
 import { describe, expect, it, vi } from "vitest";
-import { type ExecutionDriver, HarnessRuntime, type HarnessRuntimeConfig } from "../driver.js";
+import { type ExecutionDriver, HarnessRuntime, type HarnessRuntimeConfig } from "../runtime.js";
 
 const start = { identity: { userId: "actor", tenantId: "tenant" }, sessionId: "session" };
 const response = (): ModelResponse => ({
@@ -68,7 +68,7 @@ describe("controlled policy model calls", () => {
     const critic = provider();
     const project = vi.fn(
       async ({ history }: { history: readonly ChatMessage[] }, ctx: import("@agentium/core").RunContext) => {
-        await (ctx.executionServices as import("../driver.js").HarnessExecutionServices).controlModel(
+        await (ctx.executionServices as import("../runtime.js").HarnessExecutionServices).controlModel(
           "critic",
           [{ role: "user", content: "summarize" }],
           {

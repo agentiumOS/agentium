@@ -245,6 +245,9 @@ it.skipIf(!enabled).each([false, true])(
         const model = {providerId:"fixture",modelId:"fixture",generate:async()=>({message:{role:"assistant",content:"packed answer"},finishReason:"stop",usage:{promptTokens:1,completionTokens:1,totalTokens:2},raw:{}}),async *stream(){}};
         const config = {driver:harness.agentDriver({name:"packed",model}),grants:{toolIds:[],modelRoles:["main"]},completionPolicy:harness.verifiedCompletionPolicy({verifier:{verify:async()=>({verdict:"pass",reason:"Host fixture checked current candidate",evidence:["fixture:current"]})}})};
         const target = testing.createHarnessEvalTarget({config,identity:{tenantId:"fixture",userId:"fixture"}});
+        const quick = harness.createHarness({agent:{name:"quick",model},abilities:[harness.ability({id:"echo",tools:[core.defineTool({name:"echo",description:"echo",parameters:z4.object({}),execute:async()=>"ok"})]})]});
+        const quickResult = await quick.run("hello");
+        if (quickResult.status !== "completed" || quickResult.text !== "packed answer") throw new Error("Packed createHarness failed");
         ${
           withEval
             ? `const suite = new evaluation.EvalSuite({name:"packed eval",agent:target,cases:[{name:"case",input:"packed input"}],scorers:[evaluation.contains("packed answer")]});

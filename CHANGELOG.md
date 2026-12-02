@@ -1,5 +1,24 @@
 # Changelog
 
+## [4.13.0] - 2026-12-02
+
+### Added
+- **`createHarness` in `@agentium/harness`.** One call runs an Agent under budgets, grants and a session: `createHarness({ agent, budgets }).run(input)`. Tools passed on the agent, in `tools` or in abilities are granted and the `main` model role is granted unless `grants` narrows them. Ability requirements are treated as provided. Runs use a local identity and a fresh in-memory session unless `identity` or `sessionId` is passed. A custom `sessionStore` still requires a verified `identity` on every run. It accepts every `HarnessRuntime` option and exposes the runtime as `harness.runtime`.
+- **`ability({ id, tools, context, middleware, prompts, requirements })`** bundles fixed tools and context without writing `validate`, `describe` and `bind`.
+- **Task-based harness docs.** The harness README is now a quickstart with five concepts. Seven guides cover sessions, streaming, questions, permissions, context, completion checks and multi-tenancy, and reference pages and `MIGRATION.md` hold the rest. A docs test checks links and type-checks every TypeScript example against the source.
+- `examples/harness-quickstart.ts`.
+
+### Changed
+- `defineAbility` no longer requires `validate`; options are used as given when it is omitted.
+- A tool call outside the grants is denied with a reason that names the tool and `grants.toolIds`, and a missing requirement error names the `requirements` option.
+
+### Deprecated
+- `HarnessRuntime.stream()`: use `start(input, options).events()`. It still works.
+- `HarnessStartOptions.recovery.lifecycle`: use `recovery.native`. It still works.
+
+### Internal
+- `HarnessRuntime` moved from `runtime/driver.ts` to `runtime/runtime.ts`. Evidence recall and task-summary handling moved out of the per-call preparation into `runtime/continuity-step.ts`. Model-call budget accounting and native-journal branching each have one helper, and the duplicated JSON copy, canonical and digest helpers share `runtime/json.ts`. No public API or behaviour changed.
+
 ## [4.12.0] - 2026-12-01
 
 ### Added

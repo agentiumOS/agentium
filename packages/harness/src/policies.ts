@@ -10,8 +10,8 @@ import {
 } from "@agentium/core";
 import { z } from "zod/v3";
 import { validateCompletionDecision } from "./runtime/controller.js";
-import type { HarnessExecutionServices } from "./runtime/driver.js";
 import type { CompletionDecision, CompletionPolicy, ContextPolicy } from "./runtime/index.js";
+import type { HarnessExecutionServices } from "./runtime/runtime.js";
 
 interface ControlOptions {
   /** Explicit role in HarnessRuntime.models and grants.modelRoles. */

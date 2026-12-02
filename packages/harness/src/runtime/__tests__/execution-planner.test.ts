@@ -15,11 +15,11 @@ import {
 import { describe, expect, it } from "vitest";
 import { z } from "zod/v3";
 import { HarnessBudgetLedger } from "../budget.js";
-import type { HarnessExecutionServices } from "../driver.js";
 import { generateExecutionPlan, streamExecutionPlans } from "../execution-planner.js";
 import { ExecutionPlanValidationError, graphCatalogDigest } from "../execution-proposal.js";
 import type { ExecutionGraphProgram, GraphBinding } from "../graph-contracts.js";
 import { readExecutionPlan } from "../plan-commit.js";
+import type { HarnessExecutionServices } from "../runtime.js";
 
 const limits = { maxBytes: 5000, maxNodes: 10, maxDepth: 20, maxConcurrency: 2, durable: true };
 const catalog: GraphBinding[] = [

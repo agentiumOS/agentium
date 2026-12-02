@@ -45,13 +45,15 @@ export async function fetchHarnessContext(
   query: string,
   ctx: RunContext,
   configured?: Partial<HarnessContextBudget>,
-): Promise<{ messages: ChatMessage[]; diagnostics: HarnessContextDiagnostic[] }> {
+): Promise<{ messages: ChatMessage[]; entries: HarnessContextEntry[]; diagnostics: HarnessContextDiagnostic[] }> {
   const budget = { ...DEFAULT_BUDGET, ...configured };
   for (const [key, value] of Object.entries(budget)) {
     if (value !== undefined && (!Number.isFinite(value) || !Number.isInteger(value) || value < 0))
       throw new Error(`Invalid harness context budget: ${key}`);
   }
   const messages: ChatMessage[] = [];
+  /** The admitted entries, as sent: always source trust, provenance normalized, text possibly truncated. */
+  const admitted: HarnessContextEntry[] = [];
   const diagnostics: HarnessContextDiagnostic[] = [];
   const sourceIds = new Set<string>();
   for (const source of sources) {
@@ -201,7 +203,8 @@ export async function fetchHarnessContext(
           (budget.maxTokens === undefined || countTokens(text) <= budget.maxTokens - tokens)
         );
       };
-      let message = sourceMessage(source.id, entry, entry.text);
+      let text = entry.text;
+      let message = sourceMessage(source.id, entry, text);
       if (!fits(message)) {
         if (!fits(sourceMessage(source.id, entry, ""))) {
           diagnostics.push({
@@ -220,7 +223,8 @@ export async function fetchHarnessContext(
           else high = middle - 1;
         }
         if (low > 0 && /[\uD800-\uDBFF]/.test(entry.text[low - 1])) low--;
-        message = sourceMessage(source.id, entry, entry.text.slice(0, low));
+        text = entry.text.slice(0, low);
+        message = sourceMessage(source.id, entry, text);
         diagnostics.push({
           sourceId: source.id,
           entryId: entry.id,
@@ -229,9 +233,18 @@ export async function fetchHarnessContext(
         });
       }
       messages.push(message);
+      admitted.push({
+        id: entry.id,
+        text,
+        trust: "source",
+        source: structuredClone(
+          (message.providerExtras?.harnessContext as { source?: HarnessContextEntry["source"] } | undefined)?.source,
+        ),
+        byteLength: Buffer.byteLength(text),
+      });
       bytes += Buffer.byteLength(message.content as string, "utf8");
       tokens += countTokens(message.content as string);
     }
   }
-  return { messages, diagnostics };
+  return { messages, entries: admitted, diagnostics };
 }

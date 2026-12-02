@@ -1,7 +1,6 @@
 import {
   type DurableGraphJournal,
   type DurableGraphState,
-  type DurableJSON,
   durableCanonical,
   durableDigest,
   type RootExecutionController,
@@ -9,6 +8,7 @@ import {
 import { z } from "zod/v3";
 import { ExecutionPlanValidationError } from "./execution-proposal.js";
 import type { ValidatedExecutionPlan, ValidatedPlanCommitFrame } from "./graph-contracts.js";
+import { durableJSON, jsonValueSchema } from "./json.js";
 
 export interface MaterializedExecutionPlan {
   validated: ValidatedExecutionPlan;
@@ -29,15 +29,12 @@ const identity = z
     }
   });
 const integer = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
-const jsonSchema: z.ZodType<DurableJSON> = z.lazy(() =>
-  z.union([z.null(), z.boolean(), z.number().finite(), z.string(), z.array(jsonSchema), z.record(jsonSchema)]),
-);
 const nodeSchema = z
   .object({
     id: identity,
     binding: identity,
     version: identity,
-    args: z.record(jsonSchema),
+    args: z.record(jsonValueSchema),
     dependsOn: z.array(identity).optional(),
     inputsFrom: z.array(identity).optional(),
   })
@@ -71,9 +68,6 @@ const validatedSchema = z
   .strict();
 const materializedSchema = z.object({ validated: validatedSchema, nodeKeys: z.record(identity, identity) }).strict();
 
-function asJSON(value: unknown): DurableJSON {
-  return jsonSchema.parse(JSON.parse(durableCanonical(value)));
-}
 function requireScope(scope: string): void {
   identity.parse(scope);
   identity.parse(`plan:${scope}`);
@@ -274,7 +268,7 @@ export async function commitExecutionPlan(
             metadata: { scope, nodeId: node.id, planRevision: supplied.validated.plan.revision },
           };
       }
-      const materialized = asJSON(checked.materialized);
+      const materialized = durableJSON(checked.materialized);
       state.plans[revisionKey(scope, supplied.validated.plan.revision)] = materialized;
       state.metadata[`plan:${scope}`] = materialized;
     });

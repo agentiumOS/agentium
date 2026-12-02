@@ -1,7 +1,7 @@
 import type { DurableJSON, ModelProvider, StreamChunk } from "@agentium/core";
 import { describe, expect, it } from "vitest";
-import { type ExecutionDriver, HarnessRuntime } from "../driver.js";
 import { createHarnessNativeRecovery } from "../native-recovery.js";
+import { type ExecutionDriver, HarnessRuntime } from "../runtime.js";
 
 describe("native stream ownership", () => {
   it("aborts a stalled producer on early return without committing a partial response", async () => {

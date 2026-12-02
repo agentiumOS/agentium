@@ -15,7 +15,6 @@ import {
 } from "@agentium/core";
 import { describe, expect, it } from "vitest";
 import { z } from "zod/v3";
-import { type HarnessExecutionServices, HarnessRuntime, type HarnessStartOptions } from "../driver.js";
 import type { GraphToolBinding } from "../graph-contracts.js";
 import {
   createGraphRecoveryPorts,
@@ -23,6 +22,7 @@ import {
   resolveGraphEffectBinding,
   scopeGraphServices,
 } from "../graph-recovery.js";
+import { type HarnessExecutionServices, HarnessRuntime, type HarnessStartOptions } from "../runtime.js";
 
 const key = { tenantId: "tenant", taskId: "graph" };
 const definition = { id: "graph", version: "1", catalogDigest: "catalog", input: {}, limits: {} };

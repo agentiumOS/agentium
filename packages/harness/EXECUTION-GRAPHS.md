@@ -1,5 +1,7 @@
 # Recoverable execution graphs
 
+> New to the harness? Start with the [README quickstart](README.md#quickstart); this guide covers recoverable execution graphs in depth.
+
 `ExecutionGraphRuntime` combines the existing Workflow scheduler, Agent loop and ToolExecutor with the core durable task protocol. A host supplies a versioned executable catalog. A static plan or an optional model planner selects catalog operations; proposals cannot supply code or grants.
 
 ```mermaid

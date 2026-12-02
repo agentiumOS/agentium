@@ -2,7 +2,7 @@ import { Agent, type ModelProvider, type ModelResponse, ModelUsageError } from "
 import { describe, expect, it, vi } from "vitest";
 import { agentDriver } from "../../drivers.js";
 import { HarnessBudgetLedger } from "../budget.js";
-import { type ExecutionDriver, HarnessRuntime, type HarnessRuntimeConfig } from "../driver.js";
+import { type ExecutionDriver, HarnessRuntime, type HarnessRuntimeConfig } from "../runtime.js";
 
 const start = { identity: { tenantId: "t", userId: "u" }, sessionId: "s" };
 const response = (prompt = 2, completion = 3): ModelResponse => ({

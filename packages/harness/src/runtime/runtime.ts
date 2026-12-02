@@ -43,26 +43,19 @@ import {
   validateHarnessBudgets,
 } from "./budget.js";
 import {
-  boundRecallQuery,
-  createRecallUsage,
-  type EvidenceReference,
   openRecallCycle,
   type RecallBudget,
   type RecallCycle,
   type RecallPolicy,
-  type RecallResult,
   type RecallScope,
   type RecallStore,
-  recallDiagnostic,
   recallScopeSchema,
   scopesEqual,
   validateRecallConfiguration,
 } from "./recall.js";
 import {
-  readTaskSummaryAdditions,
   type TaskSummaryConfig,
   type TaskSummaryRecord,
-  updateTaskSummary,
   validateTaskSummaryConfiguration,
   validateTaskSummaryRecord,
 } from "./task-summary.js";
@@ -79,6 +72,15 @@ export { HarnessBudgetError, parseHarnessBudgetState } from "./budget.js";
 import { fetchHarnessContext } from "./context.js";
 import type { ContextPolicy } from "./context-policy.js";
 import { projectHarnessContext } from "./context-policy.js";
+import {
+  type ContinuityRun,
+  type ContinuityStep,
+  checkContinuityAssembly,
+  type GatheredContinuity,
+  gatherContinuity,
+  HarnessContinuityError,
+  validateContinuityBeforeSubmission,
+} from "./continuity-step.js";
 import type { CompletionPolicy, ModelRoleBinding, StepController, StepOverrides } from "./controller.js";
 import { validateCompletionDecision } from "./controller.js";
 import {
@@ -151,20 +153,9 @@ class SessionCommitError extends Error {
     this.name = "SessionCommitError";
   }
 }
-class HarnessContinuityError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = "HarnessContinuityError";
-  }
-}
-const recallDecisionSchema = z.union([
-  z.object({ action: z.literal("continue") }).strict(),
-  z.object({ action: z.literal("stop"), reason: z.string().trim().min(1).max(4096) }).strict(),
-  z.object({ action: z.literal("await_input"), question: z.string().trim().min(1).max(32768) }).strict(),
-]);
+const chatMessageSchema = z.custom<ChatMessage>(
+  (item) => typeof item === "object" && item !== null && "role" in item && "content" in item,
+);
 export interface HarnessGrants {
   toolIds: readonly string[];
   requiredToolIds?: readonly string[];
@@ -297,7 +288,8 @@ export interface HarnessStartOptions {
     persistBudget(state: HarnessBudgetState): Promise<void>;
     invokeTool?: ExecutionServices["invokeTool"];
     /** Opt-in application-state causal boundaries only. Does not make this
-     * driver durable or replay model calls, context, input or streaming. */
+     * driver durable or replay model calls, context, input or streaming.
+     * @deprecated Experimental; use `native`, which records model, tool and input decisions. */
     lifecycle?: HarnessRecoveryLifecycleOptions;
     /** SDK-owned recorded native decisions; the host supplies the authoritative
      * fenced task journal and recoverable effect connectors. */
@@ -472,6 +464,7 @@ export class HarnessRuntime {
   run(input: MessageContent, options: HarnessStartOptions): Promise<HarnessResult> {
     return this.start(input, options).result();
   }
+  /** @deprecated Use `start(input, options).events()`, which also exposes cancel, reply and result. */
   stream(input: MessageContent, options: HarnessStartOptions): AsyncGenerator<HarnessEvent> {
     return this.start(input, options).events();
   }
@@ -479,6 +472,7 @@ export class HarnessRuntime {
     if (!options.identity?.tenantId || !options.identity.userId || !options.sessionId)
       throw new Error("Verified tenant, actor and session identity are required");
     const config = this.config;
+    const estimate = config.estimateInputTokens ?? estimateInputTokens;
     const hostScope = config.recall
       ? z
           .object({ projectId: z.string().min(1).optional(), repositoryId: z.string().min(1).optional() })
@@ -682,6 +676,9 @@ export class HarnessRuntime {
       const usage = zero();
       let stepIndex = 0;
       const cleanupDiagnostics: string[] = [];
+      const diagnoseOnce = (code: string) => {
+        if (!cleanupDiagnostics.includes(code)) cleanupDiagnostics.push(code);
+      };
       let revision = 0;
       let completion: HarnessResult["completion"];
       let currentRole = "main";
@@ -731,13 +728,7 @@ export class HarnessRuntime {
         )) {
           let cycle: RecallCycle | undefined;
           try {
-            const record = validateTaskSummaryRecord(raw, {
-              scope: recallScope,
-              policy: config.taskSummary.policy,
-              archives: archivedHistory,
-              config: config.taskSummary,
-              conversationId,
-            });
+            const record = checkSummary(raw, conversationId, recallScope);
             if (!record) throw new Error("Invalid summary");
             // A new open attests current scope; never reuse a closed prepare session.
             cycle = await openRecallCycle({
@@ -754,13 +745,20 @@ export class HarnessRuntime {
             if (!result.valid) throw new Error("Invalid summary");
           } catch {
             delete taskSummaries[conversationId];
-            if (!cleanupDiagnostics.includes("summary_invalidated_at_commit"))
-              cleanupDiagnostics.push("summary_invalidated_at_commit");
+            diagnoseOnce("summary_invalidated_at_commit");
           } finally {
             await cycle?.close();
           }
         }
       };
+      const checkSummary = (raw: unknown, conversationId: string, scope: RecallScope) =>
+        validateTaskSummaryRecord(raw, {
+          scope,
+          policy: config.taskSummary!.policy,
+          archives: archivedHistory,
+          config: config.taskSummary!,
+          conversationId,
+        });
       const continuitySnapshot = () =>
         config.recall && memoryScope
           ? { memoryScope, ...(config.taskSummary ? { taskSummaries } : {}) }
@@ -811,16 +809,9 @@ export class HarnessRuntime {
               0,
               config.taskSummary.maxSummaryRecords,
             )) {
-              const record = validateTaskSummaryRecord(raw, {
-                scope: recallScope,
-                policy: config.taskSummary.policy,
-                archives: archivedHistory,
-                config: config.taskSummary,
-                conversationId,
-              });
+              const record = checkSummary(raw, conversationId, recallScope);
               if (record) taskSummaries[conversationId] = record;
-              else if (!cleanupDiagnostics.includes("summary_invalidated_on_reuse"))
-                cleanupDiagnostics.push("summary_invalidated_on_reuse");
+              else diagnoseOnce("summary_invalidated_on_reuse");
             }
           }
         }
@@ -861,11 +852,7 @@ export class HarnessRuntime {
               restore: (value) => {
                 const saved = z
                   .object({
-                    canonical: z.array(
-                      z.custom<ChatMessage>(
-                        (item) => typeof item === "object" && item !== null && "role" in item && "content" in item,
-                      ),
-                    ),
+                    canonical: z.array(chatMessageSchema),
                     state: z.custom<Record<string, unknown>>(
                       (item) => typeof item === "object" && item !== null && !Array.isArray(item),
                     ),
@@ -878,13 +865,7 @@ export class HarnessRuntime {
                     prepareDefaults: z.custom<StepOverrides>((item) => typeof item === "object" && item !== null),
                     replayable: z.boolean(),
                     activeTools: z.array(z.tuple([z.string(), z.array(z.string())])),
-                    conversations: z.record(
-                      z.array(
-                        z.custom<ChatMessage>(
-                          (item) => typeof item === "object" && item !== null && "role" in item && "content" in item,
-                        ),
-                      ),
-                    ),
+                    conversations: z.record(z.array(chatMessageSchema)),
                     archivedHistory: z.array(
                       z.object({
                         id: z.string(),
@@ -914,16 +895,7 @@ export class HarnessRuntime {
                 memoryScope = saved.memoryScope ?? undefined;
                 for (const key of Object.keys(taskSummaries)) delete taskSummaries[key];
                 for (const [id, raw] of Object.entries(saved.taskSummaries)) {
-                  const record =
-                    config.taskSummary && recallScope
-                      ? validateTaskSummaryRecord(raw, {
-                          scope: recallScope,
-                          policy: config.taskSummary.policy,
-                          archives: archivedHistory,
-                          config: config.taskSummary,
-                          conversationId: id,
-                        })
-                      : undefined;
+                  const record = config.taskSummary && recallScope ? checkSummary(raw, id, recallScope) : undefined;
                   if (!record) throw new Error("Invalid retained native task summary");
                   taskSummaries[id] = record;
                 }
@@ -997,7 +969,10 @@ export class HarnessRuntime {
               !request.grants.toolIds.includes(call.toolName) ||
               (activeTools.has(callCtx.runId) && !activeTools.get(callCtx.runId)!.includes(call.toolName))
             )
-              return { action: "deny", reason: "Tool is outside the effective grants" };
+              return {
+                action: "deny",
+                reason: `Tool ${call.toolName} is outside the effective grants; the host can add it to grants.toolIds`,
+              };
             if (revision > 0 && !config.allowRevisionEffects)
               return { action: "deny", reason: "Completion revisions cannot execute effects without host opt-in" };
             const logicalId = options.recovery
@@ -1033,17 +1008,8 @@ export class HarnessRuntime {
               typeof input === "string" ? input : JSON.stringify(input),
               ctx,
             )
-          : { messages: [] };
-        const entries: HarnessContextEntry[] = sources.messages.map((message) => {
-          const source = JSON.parse(String(message.content));
-          return {
-            id: source.entryId,
-            text: source.text,
-            trust: "source",
-            source: source.source,
-            byteLength: Buffer.byteLength(source.text),
-          };
-        });
+          : { messages: [], entries: [] };
+        const entries: HarnessContextEntry[] = sources.entries;
         const middleware = bound?.middleware ?? [];
         const observedSettlements = new WeakSet<ToolCallResult>();
         const lifecycleSettlements = new WeakMap<ToolCallResult, Promise<void>>();
@@ -1061,11 +1027,7 @@ export class HarnessRuntime {
         const observeSettlement = async (result: ToolCallResult, context: RunContext) => {
           if (observedSettlements.has(result)) return;
           observedSettlements.add(result);
-          if (
-            !(await runToolSettlementObservers(middleware, result, context)) &&
-            !cleanupDiagnostics.includes("tool_observation_failed")
-          )
-            cleanupDiagnostics.push("tool_observation_failed");
+          if (!(await runToolSettlementObservers(middleware, result, context))) diagnoseOnce("tool_observation_failed");
           const payload: HarnessEventPayload = {
             type: "tool.complete",
             toolName: result.toolName,
@@ -1082,14 +1044,62 @@ export class HarnessRuntime {
             ...(result.denial ? { denial: result.denial } : {}),
           };
           if (Buffer.byteLength(JSON.stringify(payload), "utf8") > 65536) {
-            if (!cleanupDiagnostics.includes("tool_observation_failed"))
-              cleanupDiagnostics.push("tool_observation_failed");
+            diagnoseOnce("tool_observation_failed");
           } else events.append(payload);
         };
         const prompts: ChatMessage[] = (bound?.promptFragments ?? []).map((fragment) => ({
           role: "system",
           content: fragment.text,
         }));
+        const continuityRun: ContinuityRun | undefined =
+          config.recall && recallScope
+            ? {
+                recall: config.recall,
+                taskSummary: config.taskSummary,
+                scope: recallScope,
+                taskSummaries,
+                pendingSummaryConversations,
+                archives: () => archivedHistory,
+                budget,
+                estimate,
+                ensureActive,
+                requestInput: (question) => services.requestInput(question),
+                recordClarification: async (callCtx, conversationId, message, provider) => {
+                  const destination = conversationId === "main" ? canonical : (conversations[callCtx.runId] ??= []);
+                  destination.push(structuredClone(message));
+                  await retain(provider, callCtx);
+                },
+                summaryContext: (callCtx, signal, deadline) =>
+                  new RunContext({
+                    sessionId: callCtx.sessionId,
+                    userId: callCtx.userId,
+                    tenantId: callCtx.tenantId,
+                    runId: callCtx.runId,
+                    eventBus: callCtx.eventBus,
+                    // Summary control calls share this model call's signal and deadline.
+                    executionServices: new Proxy(services, {
+                      get(target, property, receiver) {
+                        if (property === "controlModel")
+                          return (
+                            role: string,
+                            history: readonly ChatMessage[],
+                            controlOptions: Pick<ModelConfig, "maxTokens" | "temperature"> = {},
+                          ) => independentModel(role, history, controlOptions, false, signal, deadline);
+                        return Reflect.get(target, property, receiver);
+                      },
+                    }),
+                    signal,
+                    metadata: callCtx.metadata,
+                    sessionState: callCtx.sessionState,
+                    dependencies: callCtx.dependencies,
+                    runMode: callCtx.runMode,
+                    executionPolicy: callCtx.executionPolicy,
+                    ephemeral: callCtx.ephemeral,
+                    externalHistory: callCtx.externalHistory,
+                    questions: callCtx.questions,
+                  }),
+              }
+            : undefined;
         const prepare = async (
           provider: ModelProvider,
           messages: ChatMessage[],
@@ -1101,8 +1111,7 @@ export class HarnessRuntime {
           ensureActive();
           liveInput.assertNotWaiting();
           const callReservation = budget.reserveCall();
-          let recallCycle: RecallCycle | undefined;
-          let summarySlot: string | undefined;
+          const step: ContinuityStep = {};
           try {
             const index = stepIndex++;
             const next = config.controller?.prepareStep
@@ -1158,176 +1167,20 @@ export class HarnessRuntime {
             options.maxTokens ??= selected.capabilities?.maxOutputTokens;
             const resident = await retain(selected, callCtx, messages);
             const conversationId = callCtx.runId === request.runId ? "main" : callCtx.runId;
-            let summary: TaskSummaryRecord | undefined = taskSummaries[conversationId];
-            let summaryUpdated = false;
-            let recall: RecallResult | undefined;
-            let archiveAdditions: import("./recall.js").EvidenceExcerpt[] = [];
-            const continuityDiagnostics: import("./recall.js").RecallDiagnostic[] = [];
-            const usageState = createRecallUsage();
-            const estimateEvidenceTokens = (text: string) =>
-              (config.estimateInputTokens ?? estimateInputTokens)({
-                provider: selected,
-                messages: [{ role: "user", content: text }],
-                tools: [],
-              });
-            const openCycle = () =>
-              openRecallCycle({
-                store: config.recall!.store,
-                scope: recallScope!,
-                budget: config.recall!.budget,
-                signal: options.signal!,
-                runDeadline: options.deadline,
-                usage: usageState,
-                estimateTokens: estimateEvidenceTokens,
-              });
-            if (config.recall && recallScope) {
-              recallCycle = await openCycle();
-              if (summary) {
-                const validity = await recallCycle.validate(
-                  summary.evidence.map((item) => item.reference),
-                  summary.sourceViewRevision,
-                );
-                if (!validity.valid) {
-                  delete taskSummaries[conversationId];
-                  summary = undefined;
-                }
-              }
-              const batch = config.taskSummary
-                ? await readTaskSummaryAdditions(recallCycle, {
-                    previous: summary,
-                    archives: archivedHistory,
-                    conversationId,
-                    maxInputBytes: config.taskSummary.maxInputBytes,
-                  })
-                : undefined;
-              archiveAdditions = batch?.additions ?? [];
-              continuityDiagnostics.push(...(batch?.diagnostics ?? []));
-              // Complete all source I/O under the unchanged retrieval deadline before model latency.
-              const query = config.recall.policy.query({ history: resident }, callCtx);
-              await recallCycle.query(
-                query === undefined ? undefined : boundRecallQuery(query, config.recall.budget.maxQueryBytes),
-              );
-              if (batch?.coverage && config.taskSummary) {
-                const taskTokenFloor =
-                  (config.estimateInputTokens ?? estimateInputTokens)({
+            const { recall, summary, summaryUpdated }: GatheredContinuity = continuityRun
+              ? await gatherContinuity(
+                  continuityRun,
+                  {
                     provider: selected,
-                    messages: [...prompts, ...sources.messages, ...resident],
-                    tools: options.tools ?? [],
-                  }) +
-                  (options.maxTokens ?? 0) +
-                  128;
-                const recordCount =
-                  Object.keys(taskSummaries).length +
-                  [...pendingSummaryConversations].filter((id) => !taskSummaries[id]).length;
-                if (
-                  (budget.snapshot().modelCalls.ordinaryRemaining ?? Infinity) < 1 ||
-                  pendingSummaryConversations.has(conversationId) ||
-                  (!summary && recordCount >= config.taskSummary.maxSummaryRecords)
+                    callCtx,
+                    conversationId,
+                    resident,
+                    preamble: [...prompts, ...sources.messages],
+                    options,
+                  },
+                  step,
                 )
-                  continuityDiagnostics.push(recallDiagnostic("pending_summary", "summary"));
-                else {
-                  pendingSummaryConversations.add(conversationId);
-                  summarySlot = conversationId;
-                  const summaryServices = new Proxy(services, {
-                    get(target, property, receiver) {
-                      if (property === "controlModel")
-                        return (
-                          role: string,
-                          history: readonly ChatMessage[],
-                          controlOptions: Pick<ModelConfig, "maxTokens" | "temperature"> = {},
-                        ) => independentModel(role, history, controlOptions, false, options.signal, options.deadline);
-                      return Reflect.get(target, property, receiver);
-                    },
-                  });
-                  const summaryContext = new RunContext({
-                    sessionId: callCtx.sessionId,
-                    userId: callCtx.userId,
-                    tenantId: callCtx.tenantId,
-                    runId: callCtx.runId,
-                    eventBus: callCtx.eventBus,
-                    executionServices: summaryServices,
-                    signal: options.signal,
-                    metadata: callCtx.metadata,
-                    sessionState: callCtx.sessionState,
-                    dependencies: callCtx.dependencies,
-                    runMode: callCtx.runMode,
-                    executionPolicy: callCtx.executionPolicy,
-                    ephemeral: callCtx.ephemeral,
-                    externalHistory: callCtx.externalHistory,
-                    questions: callCtx.questions,
-                  });
-                  const update = await updateTaskSummary({
-                    previous: summary,
-                    additions: batch.additions,
-                    coverage: batch.coverage,
-                    archives: archivedHistory,
-                    scope: recallScope,
-                    config: config.taskSummary,
-                    ctx: summaryContext,
-                    cycle: recallCycle,
-                    taskTokenFloor,
-                    remainingTokens: budget.snapshot().tokens.ordinaryRemaining ?? Infinity,
-                    recordCount,
-                    estimateTokens: estimateEvidenceTokens,
-                  });
-                  summary = update.record;
-                  summaryUpdated = update.updated;
-                  continuityDiagnostics.push(...update.diagnostics);
-                }
-              }
-              const observed = () => {
-                const result = recallCycle!.result(archiveAdditions);
-                result.diagnostics = [...result.diagnostics, ...continuityDiagnostics];
-                if (continuityDiagnostics.length && result.status !== "failed") result.status = "partial";
-                return result;
-              };
-              recall = observed();
-              let clarifications = 0;
-              while (true) {
-                const raw = await config.recall.policy.decide(structuredClone(recall), callCtx);
-                ensureActive();
-                options.signal?.throwIfAborted();
-                const decision = recallDecisionSchema.parse(raw);
-                if (decision.action === "continue") break;
-                if (decision.action === "stop") throw new HarnessContinuityError("recall_stopped", decision.reason);
-                if (clarifications >= (config.recall.maxClarifications ?? 1))
-                  throw new HarnessContinuityError("clarification_limit", "Recall clarification limit reached");
-                clarifications++;
-                await recallCycle.close();
-                const reply = await services.requestInput({ question: decision.question });
-                ensureActive();
-                options.signal?.throwIfAborted();
-                if (options.deadline !== undefined && Date.now() >= options.deadline)
-                  throw new HarnessContinuityError(
-                    "recall_deadline",
-                    "Recall call deadline exhausted while awaiting clarification",
-                  );
-                const evidence: ChatMessage = { role: "user", content: reply.input };
-                const destination = conversationId === "main" ? canonical : (conversations[callCtx.runId] ??= []);
-                destination.push(structuredClone(evidence));
-                resident.push(structuredClone(evidence));
-                await retain(selected, callCtx);
-                recallCycle = await openCycle();
-                const newQuery = config.recall.policy.query({ history: resident }, callCtx);
-                await recallCycle.query(
-                  newQuery === undefined ? undefined : boundRecallQuery(newQuery, config.recall.budget.maxQueryBytes),
-                );
-                const references = [
-                  ...archiveAdditions.map((item) => item.reference),
-                  ...(summary?.evidence.map((item) => item.reference) ?? []),
-                ];
-                if (
-                  references.length &&
-                  !(await recallCycle.validate(references, summary?.sourceViewRevision ?? recall?.viewRevision ?? ""))
-                    .valid
-                ) {
-                  delete taskSummaries[conversationId];
-                  summary = undefined;
-                  archiveAdditions = [];
-                }
-                recall = observed();
-              }
-            }
+              : { summary: taskSummaries[conversationId], summaryUpdated: false };
             const composed = [...prompts, ...sources.messages, ...resident];
             const transformed = await runBeforeModel(middleware, composed, callCtx);
             const contextPolicy =
@@ -1342,7 +1195,7 @@ export class HarnessRuntime {
                       128 +
                       Math.max(
                         0,
-                        (config.estimateInputTokens ?? estimateInputTokens)({
+                        estimate({
                           provider: selected,
                           messages: [],
                           tools: options.tools ?? [],
@@ -1354,50 +1207,12 @@ export class HarnessRuntime {
               recall,
               taskSummary: summary,
             });
-            if (config.recall && recall) {
-              const requiredIds = new Set([
-                ...recall.excerpts.map((item) => item.id),
-                ...(summary ? [summary.id] : []),
-              ]);
-              const inserted = projection.messages.filter((message) => message.providerExtras?.harnessContext);
-              const markers = inserted.map((message) => ({
-                role: message.role,
-                metadata: z
-                  .object({ entryId: z.string(), trust: z.literal("source") })
-                  .passthrough()
-                  .safeParse(message.providerExtras?.harnessContext),
-              }));
-              if (markers.some((message) => message.role !== "user" || !message.metadata.success))
-                throw new HarnessContinuityError(
-                  "source_trust_violation",
-                  "Continuity evidence must remain user source data",
-                );
-              const omissions = [...requiredIds].filter(
-                (id) =>
-                  !markers.some((message) => message.metadata.success && message.metadata.data.entryId === id) ||
-                  projection.provenance.some((item) => item.sourceId === id && !item.included),
-              );
-              if (omissions.length) {
-                const partial: RecallResult = {
-                  ...recall,
-                  status: "partial",
-                  diagnostics: [...recall.diagnostics, recallDiagnostic("partial_evidence", "assembly")],
-                };
-                const decision = recallDecisionSchema.parse(
-                  await config.recall.policy.decide(structuredClone(partial), callCtx),
-                );
-                ensureActive();
-                if (decision.action !== "continue")
-                  throw new HarnessContinuityError(
-                    "recall_assembly_omitted",
-                    "Required continuity evidence was omitted by prompt allocation",
-                  );
-              }
-            }
+            if (continuityRun && recall)
+              await checkContinuityAssembly(continuityRun, recall, summary, projection, callCtx);
             ensureActive();
             options.signal?.throwIfAborted();
             activeTools.set(callCtx.runId, active);
-            const projectedInput = (config.estimateInputTokens ?? estimateInputTokens)({
+            const projectedInput = estimate({
               provider: selected,
               messages: projection.messages,
               tools: options.tools ?? [],
@@ -1409,25 +1224,10 @@ export class HarnessRuntime {
               selected.unknownCapabilities,
               projectedInput + (config.recall ? 128 : 0),
             );
-            if (recallCycle && recall) {
-              const references: EvidenceReference[] = [
-                ...recall.excerpts.map((item) => item.reference),
-                ...(summary?.evidence.map((item) => item.reference) ?? []),
-              ];
-              if (references.length || recall.status !== "failed") {
-                const validity = await recallCycle.validate(
-                  references,
-                  summary?.sourceViewRevision ?? recall.viewRevision ?? "",
-                );
-                if (!validity.valid) {
-                  delete taskSummaries[conversationId];
-                  throw new HarnessContinuityError(
-                    "recall_validation_failed",
-                    "Continuity evidence changed or could not be validated before submission",
-                  );
-                }
-              }
-            }
+            if (step.cycle && recall)
+              await validateContinuityBeforeSubmission(step.cycle, recall, summary, () => {
+                delete taskSummaries[conversationId];
+              });
             const reservation = budget.reserve(projectedInput, options.maxTokens, false, callReservation);
             if (summary && summaryUpdated) taskSummaries[conversationId] = summary;
             if (reservation.maxTokens !== undefined) options.maxTokens = reservation.maxTokens;
@@ -1436,10 +1236,9 @@ export class HarnessRuntime {
             callReservation.release();
             throw error;
           } finally {
-            if (summarySlot) pendingSummaryConversations.delete(summarySlot);
-            await recallCycle?.close();
-            if (recallCycle?.cleanupFailed && !cleanupDiagnostics.includes("recall_cleanup_failed"))
-              cleanupDiagnostics.push("recall_cleanup_failed");
+            if (step.summarySlot) pendingSummaryConversations.delete(step.summarySlot);
+            await step.cycle?.close();
+            if (step.cycle?.cleanupFailed) diagnoseOnce("recall_cleanup_failed");
           }
         };
         const account = (provider: ModelProvider, amount: TokenUsage) => {
@@ -1466,6 +1265,47 @@ export class HarnessRuntime {
               },
             });
         };
+        /** Generate under a reservation, then settle and persist the budget and account usage once,
+         * including usage reported by a failed call. `afterSettle` runs inside the same guard. */
+        const settleModelCall = async (
+          provider: ModelProvider,
+          reservation: ReturnType<HarnessBudgetLedger["reserve"]>,
+          generate: () => Promise<ModelResponse>,
+          afterSettle: (response: ModelResponse) => void | Promise<void>,
+          accountUsage = true,
+        ): Promise<ModelResponse> => {
+          let accounted = false;
+          try {
+            ensureActive();
+            const response = await generate();
+            reservation.settle(response.usage);
+            await persistBudget();
+            if (accountUsage) account(provider, response.usage);
+            accounted = true;
+            ensureActive();
+            await afterSettle(response);
+            return response;
+          } catch (error) {
+            const amount = error instanceof ModelUsageError ? error.usage : undefined;
+            if (amount && !accounted) {
+              reservation.settle(amount);
+              account(provider, amount);
+            }
+            throw error;
+          } finally {
+            reservation.settle();
+            await persistBudget();
+          }
+        };
+        /** Journal a decision when native recovery is on; otherwise just run it.
+         * `input` is only evaluated for the journal. */
+        const journaled = <T>(
+          kind: string,
+          input: () => unknown,
+          work: () => Promise<T>,
+          parse: (value: unknown) => T,
+          encode: (value: T) => unknown = (value) => value,
+        ): Promise<T> => (native ? native.run(kind, input(), async () => encode(await work()), parse) : work());
         const independentModel = (
           role: string,
           messages: readonly ChatMessage[],
@@ -1510,7 +1350,7 @@ export class HarnessRuntime {
                     "Control model calls require independent plain messages without provider/tool continuation",
                   );
                 validateHarnessMessages(projection, projection);
-                const projectedInput = (config.estimateInputTokens ?? estimateInputTokens)({
+                const projectedInput = estimate({
                   provider: binding.provider,
                   messages: projection,
                   tools: [],
@@ -1525,42 +1365,31 @@ export class HarnessRuntime {
                 );
                 const reservation = budget.reserve(projectedInput, requestedOutput, finishing);
                 const maxTokens = reservation.maxTokens;
-                let accounted = false;
-                try {
-                  ensureActive();
-                  const response = await generateObserved(
-                    binding.provider,
-                    projection,
-                    {
-                      ...options,
-                      ...(maxTokens !== undefined ? { maxTokens } : {}),
-                      signal: operationSignal
-                        ? AbortSignal.any([controller.signal, operationSignal])
-                        : controller.signal,
-                      deadline: operationDeadline ?? request.deadline,
-                    },
-                    reservation.start,
-                  );
-                  reservation.settle(response.usage);
-                  await persistBudget();
-                  if (!native) account(binding.provider, response.usage);
-                  accounted = true;
-                  ensureActive();
-                  operationSignal?.throwIfAborted();
-                  if (response.finishReason !== "stop" || response.message.toolCalls?.length)
-                    throw new Error("Control model must return a complete tool-free response");
-                  return response;
-                } catch (error) {
-                  const amount = error instanceof ModelUsageError ? error.usage : undefined;
-                  if (amount && !accounted) {
-                    reservation.settle(amount);
-                    account(binding.provider, amount);
-                  }
-                  throw error;
-                } finally {
-                  reservation.settle();
-                  await persistBudget();
-                }
+                return settleModelCall(
+                  binding.provider,
+                  reservation,
+                  () =>
+                    generateObserved(
+                      binding.provider,
+                      projection,
+                      {
+                        ...options,
+                        ...(maxTokens !== undefined ? { maxTokens } : {}),
+                        signal: operationSignal
+                          ? AbortSignal.any([controller.signal, operationSignal])
+                          : controller.signal,
+                        deadline: operationDeadline ?? request.deadline,
+                      },
+                      reservation.start,
+                    ),
+                  (response) => {
+                    operationSignal?.throwIfAborted();
+                    if (response.finishReason !== "stop" || response.message.toolCalls?.length)
+                      throw new Error("Control model must return a complete tool-free response");
+                  },
+                  // Native recovery accounts after the journal so replayed responses count too.
+                  !native,
+                );
               };
               if (!native) return generate();
               const response = await native.run(
@@ -1657,22 +1486,12 @@ export class HarnessRuntime {
           retainHistory: config.residentHistory
             ? (provider, messages, context) =>
                 track(
-                  native
-                    ? native.run(
-                        "retain-history",
-                        { providerId: provider?.providerId, modelId: provider?.modelId, messages },
-                        () => retain(provider, context, messages),
-                        (value) =>
-                          z
-                            .array(
-                              z.custom<ChatMessage>(
-                                (item) =>
-                                  typeof item === "object" && item !== null && "role" in item && "content" in item,
-                              ),
-                            )
-                            .parse(value),
-                      )
-                    : retain(provider, context, messages),
+                  journaled(
+                    "retain-history",
+                    () => ({ providerId: provider?.providerId, modelId: provider?.modelId, messages }),
+                    () => retain(provider, context, messages),
+                    (value) => z.array(chatMessageSchema).parse(value),
+                  ),
                 )
             : undefined,
           retrieveHistory: (referenceId) =>
@@ -1696,51 +1515,31 @@ export class HarnessRuntime {
                 assertLifecycleContext(callCtx ?? ctx);
                 const generate = async () => {
                   const call = await prepare(provider, messages, options, callCtx);
-                  let accounted = false;
-                  try {
-                    ensureActive();
-                    const response = await generateObserved(
-                      call.provider,
-                      call.messages,
-                      call.options,
-                      call.reservation.start,
-                    );
-                    call.reservation.settle(response.usage);
-                    await persistBudget();
-                    account(call.provider, response.usage);
-                    accounted = true;
-                    ensureActive();
-                    await lifecycle?.settle(
-                      modelRecoveryBoundary(call.provider, call.messages, call.options, response),
-                    );
-                    ensureActive();
-                    await runAfterModel(middleware, response, callCtx ?? ctx);
-                    return response;
-                  } catch (error) {
-                    const amount = error instanceof ModelUsageError ? error.usage : undefined;
-                    if (amount && !accounted) {
-                      call.reservation.settle(amount);
-                      account(call.provider, amount);
-                    }
-                    throw error;
-                  } finally {
-                    call.reservation.settle();
-                    await persistBudget();
-                  }
+                  return settleModelCall(
+                    call.provider,
+                    call.reservation,
+                    () => generateObserved(call.provider, call.messages, call.options, call.reservation.start),
+                    async (response) => {
+                      await lifecycle?.settle(
+                        modelRecoveryBoundary(call.provider, call.messages, call.options, response),
+                      );
+                      ensureActive();
+                      await runAfterModel(middleware, response, callCtx ?? ctx);
+                    },
+                  );
                 };
-                return native
-                  ? native.run(
-                      "model",
-                      {
-                        providerId: provider.providerId,
-                        modelId: provider.modelId,
-                        messages,
-                        options: nativeRequestOptions(options),
-                      },
-                      async () => nativeModelValue(await generate()),
-                      parseNativeModelResponse,
-                    )
-                  : generate();
+                return journaled(
+                  "model",
+                  () => ({
+                    providerId: provider.providerId,
+                    modelId: provider.modelId,
+                    messages,
+                    options: nativeRequestOptions(options),
+                  }),
+                  generate,
+                  parseNativeModelResponse,
+                  nativeModelValue,
+                );
               })(),
             ),
           streamModel: (provider, messages, options, callCtx) => {
@@ -1916,8 +1715,12 @@ export class HarnessRuntime {
               await runAfterTool(middleware, result, callCtx ?? ctx);
               return null;
             };
-            if (native) await native.run("observe-tool", { result }, observe, () => undefined);
-            else await observe();
+            await journaled(
+              "observe-tool",
+              () => ({ result }),
+              observe,
+              () => null,
+            );
           },
           dispatch: (call) =>
             track(
@@ -1974,8 +1777,12 @@ export class HarnessRuntime {
               for (const result of results) await observeSettlement(result, context);
               return null;
             };
-            if (native) await native.run("tool-batch", { results }, observe, () => undefined);
-            else await observe();
+            await journaled(
+              "tool-batch",
+              () => ({ results }),
+              observe,
+              () => null,
+            );
           },
           append: (messages) => {
             ensureActive();
@@ -2077,11 +1884,12 @@ export class HarnessRuntime {
               : undefined) ?? {}
           );
         };
-        prepareDefaults = native
-          ? await native.run("prepare-run", {}, prepareRun, (value) =>
-              z.custom<StepOverrides>((item) => typeof item === "object" && item !== null).parse(value),
-            )
-          : await prepareRun();
+        prepareDefaults = await journaled(
+          "prepare-run",
+          () => ({}),
+          prepareRun,
+          (value) => z.custom<StepOverrides>((item) => typeof item === "object" && item !== null).parse(value),
+        );
         if (prepareDefaults.stop) throw new HarnessBudgetError(prepareDefaults.stop.reason);
         events.append({ type: "run.started", driverId: config.driver.id });
         let current = request;
@@ -2120,10 +1928,9 @@ export class HarnessRuntime {
                   ),
                 )
               : undefined;
-          const decision =
-            config.completionPolicy && native
-              ? await native.run("completion", { final, revision }, evaluateCompletion, validateCompletionDecision)
-              : await evaluateCompletion();
+          const decision = config.completionPolicy
+            ? await journaled("completion", () => ({ final, revision }), evaluateCompletion, validateCompletionDecision)
+            : undefined;
           if (decision) {
             completion = { policyId: config.completionPolicy?.id ?? "completion", revision, decision };
             services.emit({
@@ -2185,8 +1992,12 @@ export class HarnessRuntime {
           await validateSummariesAtCommit();
           return null;
         };
-        if (native) await native.run("finalize", {}, finalize, () => undefined);
-        else await finalize();
+        await journaled(
+          "finalize",
+          () => ({}),
+          finalize,
+          () => null,
+        );
         await lifecycle?.finish();
         ensureActive();
         commitAttempted = true;

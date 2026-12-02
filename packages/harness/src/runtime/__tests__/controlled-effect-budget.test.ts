@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod/v3";
-import { type ExecutionDriver, HarnessRuntime } from "../driver.js";
+import { type ExecutionDriver, HarnessRuntime } from "../runtime.js";
 
 const start = { identity: { tenantId: "fixture", userId: "fixture" }, sessionId: "effect-budget" };
 

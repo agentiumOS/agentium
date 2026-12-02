@@ -3,13 +3,13 @@ import { defineTool, durableDigest, RunContext } from "@agentium/core";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod/v3";
 import { agentDriver } from "../../drivers.js";
-import { type ExecutionDriver, HarnessRuntime } from "../driver.js";
 import {
   createHarnessRecoveryLifecycle,
   type HarnessRecoveryBoundary,
   type HarnessRecoveryLifecycleOptions,
   type HarnessRecoveryState,
 } from "../recovery-lifecycle.js";
+import { type ExecutionDriver, HarnessRuntime } from "../runtime.js";
 
 const scope = { tenantId: "tenant-a", taskId: "task-a" };
 const stateSchema = z.object({ models: z.number(), tools: z.array(z.string()) });

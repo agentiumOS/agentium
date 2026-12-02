@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import type { RunContext } from "@agentium/core";
+import { canonicalJSONText } from "./json.js";
 import { sortHarnessMiddleware } from "./middleware.js";
 import {
   type HarnessRuntimeReferences,
@@ -489,7 +490,8 @@ export function resolveHarness(
   const description = describeHarnessDefinition(definition);
   const provided = new Set(options.requirements ?? []);
   for (const requirement of description.requirements)
-    if (!provided.has(requirement)) fail(`requirements.${requirement}`, "missing host-provided requirement");
+    if (!provided.has(requirement))
+      fail(`requirements.${requirement}`, `missing host-provided requirement; pass "${requirement}" in requirements`);
   const defaults = { ...description.defaults };
   if (defaults.workspace)
     defaults.workspace =
@@ -547,18 +549,9 @@ export function exportHarnessManifest(input: HarnessDefinition): HarnessManifest
   );
   return (portable as Extract<HarnessDefinition, { kind: "portable" }>).manifest;
 }
-function canonical(value: JsonValue): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value !== null && typeof value === "object")
-    return `{${Object.keys(value)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
-      .join(",")}}`;
-  return JSON.stringify(value);
-}
 export function hashHarnessManifest(input: HarnessManifest): string {
   return createHash("sha256")
-    .update(canonical(validateHarnessManifest(input) as unknown as JsonValue), "utf8")
+    .update(canonicalJSONText(validateHarnessManifest(input) as unknown as JsonValue), "utf8")
     .digest("hex");
 }
 export async function bindHarness(resolved: ResolvedHarness, ctx: RunContext): Promise<BoundHarness> {

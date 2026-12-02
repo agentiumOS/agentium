@@ -10,6 +10,7 @@ import {
   type ToolResult,
 } from "@agentium/core";
 import { z } from "zod/v3";
+import { canonicalJSONText, omitUndefined } from "./json.js";
 
 function isJSON(value: unknown, seen = new Set<object>()): value is DurableJSON {
   if (value === null || typeof value === "string" || typeof value === "boolean") return true;
@@ -140,33 +141,10 @@ export class HarnessNativeRecoveryError extends Error {
   }
 }
 
-function defined(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(defined);
-  if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype)
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([, item]) => item !== undefined)
-        .map(([key, item]) => [key, defined(item)]),
-    );
-  return value;
-}
 export function nativeJSON(value: unknown): DurableJSON {
-  return JSON.parse(JSON.stringify(jsonSchema.parse(defined(value))));
+  return JSON.parse(JSON.stringify(jsonSchema.parse(omitUndefined(value))));
 }
-function canonicalJSON(value: unknown): string {
-  const item = nativeJSON(value);
-  const order = (next: DurableJSON): DurableJSON => {
-    if (Array.isArray(next)) return next.map(order);
-    if (next !== null && typeof next === "object")
-      return Object.fromEntries(
-        Object.keys(next)
-          .sort()
-          .map((key) => [key, order(next[key])]),
-      );
-    return next;
-  };
-  return JSON.stringify(order(item));
-}
+const canonicalJSON = (value: unknown): string => canonicalJSONText(nativeJSON(value));
 
 // Content-defined boundaries survive insertions earlier in a growing history.
 // A fixed-width split would rewrite every later fragment whenever a counter or

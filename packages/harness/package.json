@@ -49,9 +49,11 @@
   },
   "files": [
     "dist",
+    "docs",
     "CONVERSATIONAL-RUNS.md",
     "DEPENDABILITY.md",
-    "EXECUTION-GRAPHS.md"
+    "EXECUTION-GRAPHS.md",
+    "MIGRATION.md"
   ],
   "scripts": {
     "build": "tsdown --config ../../tsdown.config.ts && tsc -p tsconfig.build.json --emitDeclarationOnly --declaration --pretty false && node ../../scripts/cjs-declarations.mjs",

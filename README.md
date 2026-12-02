@@ -304,4 +304,4 @@ MIT
 
 ## Runtime and migration compatibility
 
-Agentium supports Node 22.18+ in the 22.x line and Node 24.11+ in the 24.x line. CI tests both; release builds use Node 24. Current protocol adapters coexist with explicit legacy MCP/A2A paths. See the [core migration guidance](packages/core/README.md), [harness migration example](packages/harness/README.md), [queue compatibility notes](packages/queue/README.md), and [voice validation limits](packages/core/src/voice/README.md) for supported configuration and integration requirements.
+Agentium supports Node 22.18+ in the 22.x line and Node 24.11+ in the 24.x line. CI tests both; release builds use Node 24. Current protocol adapters coexist with explicit legacy MCP/A2A paths. See the [core migration guidance](packages/core/README.md), [harness migration example](packages/harness/MIGRATION.md#explicit-migration-from-agentdeep), [queue compatibility notes](packages/queue/README.md), and [voice validation limits](packages/core/src/voice/README.md) for supported configuration and integration requirements.

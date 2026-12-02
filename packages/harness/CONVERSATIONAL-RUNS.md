@@ -1,4 +1,6 @@
-# Conversational runs (4.6)
+# Conversational runs
+
+> New to the harness? Start with the [README quickstart](README.md#quickstart); this guide covers live questions, steering, public messages and compaction in depth.
 
 Questions, steering, public messages and compaction stay inside one live run.
 The runtime retains the session lease, Agent instance, transcript, provider

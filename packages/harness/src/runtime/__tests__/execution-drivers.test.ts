@@ -1,9 +1,14 @@
 import type { ModelProvider } from "@agentium/core";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod/v3";
-import { type ExecutionDriver, HarnessRuntime, type HarnessRuntimeConfig, HarnessUnsupportedError } from "../driver.js";
 import { HarnessEventGapError, InMemoryHarnessEventStore } from "../events.js";
 import { createHarnessDefinition, exportHarnessManifest, loadHarnessManifest } from "../resolve.js";
+import {
+  type ExecutionDriver,
+  HarnessRuntime,
+  type HarnessRuntimeConfig,
+  HarnessUnsupportedError,
+} from "../runtime.js";
 import { HarnessResourcePool, InMemoryHarnessSessionStore } from "../session-bindings.js";
 
 const identity = { tenantId: "tenant-a", userId: "actor" };

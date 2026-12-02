@@ -4,8 +4,9 @@ export {
   currentSessionRecallPolicy,
   incrementalTaskSummaryPolicy,
 } from "./continuity-policies.js";
-export type { Ability, AbilityDefinition, AbilityDescription } from "./definition.js";
+export type { Ability, AbilityDefinition, AbilityDescription, AbilityParts } from "./definition.js";
 export {
+  ability,
   defineAbility,
   defineHarness,
   describeHarness,
@@ -15,6 +16,8 @@ export {
   loadManifest,
 } from "./definition.js";
 export { agentDriver, teamDriver, workflowDriver } from "./drivers.js";
+export type { Harness, HarnessOptions, HarnessRunOptions } from "./harness.js";
+export { createHarness } from "./harness.js";
 export { requestInputTool } from "./input-tool.js";
 export type { MCPResourceClient, MCPResourceGrant, MCPResourcesOptions } from "./mcp-resources.js";
 export { mcpResources } from "./mcp-resources.js";

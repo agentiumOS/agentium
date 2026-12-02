@@ -7,7 +7,7 @@ import {
   type HarnessDriverOutput,
   HarnessRuntime,
   type HarnessRuntimeConfig,
-} from "../driver.js";
+} from "../runtime.js";
 
 const usage = { promptTokens: 1, completionTokens: 1, totalTokens: 2 };
 const identity = { tenantId: "tenant", userId: "actor" };

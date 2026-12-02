@@ -1,5 +1,7 @@
 # Dependable Agent and harness usage
 
+> New to the harness? Start with the [README quickstart](README.md#quickstart); this guide covers the dependability contract in depth.
+
 Start with the ordinary Agent. Add a harness when the host needs shared execution policy, budgets, canonical session ownership or control policies. Recall, task summaries, verification and evaluation are optional. None requires a particular provider or database.
 
 ## 1. One Agent, a typed tool and cancellation

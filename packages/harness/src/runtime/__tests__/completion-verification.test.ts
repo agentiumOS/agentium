@@ -1,7 +1,7 @@
 import type { ToolCallResult } from "@agentium/core";
 import { describe, expect, it, vi } from "vitest";
 import { verifiedCompletionPolicy } from "../../policies.js";
-import { type ExecutionDriver, HarnessRuntime } from "../driver.js";
+import { type ExecutionDriver, HarnessRuntime } from "../runtime.js";
 
 const start = { identity: { tenantId: "tenant", userId: "actor" }, sessionId: "proof" };
 function driver(execute: ExecutionDriver["start"] = async () => ({ text: "All tests passed" })): ExecutionDriver {

@@ -4,9 +4,9 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod/v3";
 import { agentDriver } from "../../drivers.js";
 import { fetchHarnessContext } from "../context.js";
-import { HarnessRuntime } from "../driver.js";
 import { runBeforeModel, sortHarnessMiddleware, validateHarnessMessages } from "../middleware.js";
 import { createHarnessDefinition } from "../resolve.js";
+import { HarnessRuntime } from "../runtime.js";
 import type { HarnessContextEntry, HarnessMiddleware } from "../types.js";
 
 const context = (signal?: AbortSignal) =>

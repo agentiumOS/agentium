@@ -20,9 +20,9 @@ import { afterAll, describe, expect, it } from "vitest";
 import { z } from "zod/v3";
 import { agentDriver } from "../../drivers.js";
 import { parseHarnessBudgetState } from "../budget.js";
-import { HarnessRuntime } from "../driver.js";
 import { ExecutionGraphRuntime } from "../execution-graph.js";
 import type { ExecutionPlan, GraphToolBinding } from "../graph-contracts.js";
+import { HarnessRuntime } from "../runtime.js";
 
 const fixtureVersion = "agentium.graph.offline-paired/v1";
 const providerId = "agentium/offline-graph-evaluation";

@@ -42,7 +42,7 @@ console.log(result.text);
 
 Use `HarnessRuntime({ definition, driver: agentDriver(config), ... })` for a harness-owned Agent, or pass an already configured Agent to borrow it. Agent-specific definition defaults apply only to the configuration form. Core's neutral `ExecutionServices` port supplies model/tool operations, authorization, cancellation and owned work; it contains no harness definitions, controllers or manifests. Application callers normally let a driver supply that port.
 
-`Agent.deep()`, `AgentConfig.harness`, `harnessOptions`, `replaceTools` and `harnessDescription` were removed in 4.0.0. Explicit workspace configuration requires `{path, mode: "read" | "write"}`. Ordinary Agent options remain available; the [harness migration guide](../harness/README.md) shows the removed deep preset's behaviors as explicit choices. Stored conversation readers and public Zod 3 tool schemas remain supported.
+`Agent.deep()`, `AgentConfig.harness`, `harnessOptions`, `replaceTools` and `harnessDescription` were removed in 4.0.0. Explicit workspace configuration requires `{path, mode: "read" | "write"}`. Ordinary Agent options remain available; the [harness migration guide](../harness/MIGRATION.md#explicit-migration-from-agentdeep) shows the removed deep preset's behaviors as explicit choices. Stored conversation readers and public Zod 3 tool schemas remain supported.
 
 Borrowed approval dispatchers stay open when an Agent closes. `Agent.close({closeStorage:false})` releases Agent-owned resources while leaving a supplied storage client with its host; harness-owned Agent drivers use this mode. Ordinary `close()` still closes configured memory storage, after owned memory work settles. It rejects busy Agents instead of cancelling admitted work and waits up to 30 seconds for memory by default. A timed-out or cancelled drain leaves storage open and run admission closed; retry close once that work settles. See the [dependability guide](https://github.com/agentiumOS/agentium/blob/main/packages/harness/DEPENDABILITY.md) for typed errors, cancellation and the three adoption paths.
 
@@ -135,7 +135,7 @@ Run `npx vitest run packages/core/src/session/__tests__/incremental-session.test
 
 ### Optional resources, handoff, calls and recovery
 
-- Harness MCP context reads are configured with [`mcpResources`](../harness/README.md#approved-mcp-resources), explicit URI/MIME grants and host authorization.
+- Harness MCP context reads are configured with [`mcpResources`](../harness/docs/guides/context-and-abilities.md#approved-mcp-resources), explicit URI/MIME grants and host authorization.
 - [`Agent.stream` handoff](src/handoff/README.md) follows target agents lazily while preserving canonical messages, settled tool results, policy and cancellation. Harness-controlled implicit Agent handoff remains guarded; an execution driver must own delegation when it owns the session and capabilities.
 - [`@agentium/core/telephony`](src/telephony/README.md) supplies provider-neutral call intents and optional Twilio, Telnyx, Exotel, SignalWire, Vonage and LiveKit SIP adapters. HTTP providers use fetch ports; LiveKit uses structural host SDK clients. No telephony SDK is required to import core.
 - [Live recovery](src/voice/README.md) is opt-in. Gemini uses safe session handles; OpenAI supports an explicit empty-session fallback. Uncertain tool effects require reconciliation. Recovery never replays input, tool actions or speech.

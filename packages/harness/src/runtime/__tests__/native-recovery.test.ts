@@ -10,7 +10,6 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod/v3";
 import { agentDriver } from "../../drivers.js";
-import { type ExecutionDriver, type HarnessBudgetState, HarnessRuntime, type RunHandle } from "../driver.js";
 import {
   createHarnessNativeRecovery,
   HarnessNativeInputPending,
@@ -18,6 +17,7 @@ import {
   isHarnessNativeInputPending,
   nativeJSON,
 } from "../native-recovery.js";
+import { type ExecutionDriver, type HarnessBudgetState, HarnessRuntime, type RunHandle } from "../runtime.js";
 
 const identity = { tenantId: "tenant", userId: "actor" };
 const zero = { promptTokens: 1, completionTokens: 1, totalTokens: 2 };

@@ -1,8 +1,8 @@
 import { Agent, type ChatMessage, type ModelProvider } from "@agentium/core";
 import { describe, expect, it, vi } from "vitest";
 import { agentDriver } from "../../drivers.js";
-import { type ExecutionDriver, HarnessRuntime, type HarnessRuntimeConfig } from "../driver.js";
 import type { HistoryArchive, ResidentHistoryPolicy } from "../history.js";
+import { type ExecutionDriver, HarnessRuntime, type HarnessRuntimeConfig } from "../runtime.js";
 import { InMemoryHarnessSessionStore } from "../session-bindings.js";
 
 const start = { identity: { tenantId: "t", userId: "u" }, sessionId: "s" };

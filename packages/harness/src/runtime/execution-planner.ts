@@ -11,7 +11,6 @@ import {
   type RootExecutionController,
 } from "@agentium/core";
 import { z } from "zod/v3";
-import type { HarnessExecutionServices } from "./driver.js";
 import { ExecutionPlanValidationError, graphCatalogDescriptor, validateExecutionPlan } from "./execution-proposal.js";
 import type {
   ExecutionGraphPlannerOptions,
@@ -19,8 +18,10 @@ import type {
   GraphBinding,
   PlanValidationLimits,
 } from "./graph-contracts.js";
+import { durableJSON } from "./json.js";
 import { commitExecutionPlan, type MaterializedExecutionPlan, readExecutionPlan } from "./plan-commit.js";
 import { awaitPlanningOperation, decodePlanCommitFrames } from "./plan-stream.js";
+import type { HarnessExecutionServices } from "./runtime.js";
 
 export interface ExecutionPlanGenerationOptions {
   program: ExecutionGraphProgram;
@@ -37,9 +38,6 @@ export interface ExecutionPlanGenerationOptions {
 class PlanningAlreadyActiveError extends ExecutionPlanValidationError {}
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
-const value: z.ZodType<DurableJSON> = z.lazy(() =>
-  z.union([z.null(), z.boolean(), z.number().finite(), z.string(), z.array(value), z.record(value)]),
-);
 const message = z.object({ role: z.enum(["system", "user"]), content: z.string() }).strict();
 const requestSchema = z
   .object({
@@ -107,9 +105,6 @@ type Context = {
   deadline?: number;
 };
 
-function json(input: unknown): DurableJSON {
-  return value.parse(JSON.parse(durableCanonical(input)));
-}
 function bounded(text: string, bytes: number): string {
   return Buffer.byteLength(text) <= bytes ? text : Buffer.from(text).subarray(0, bytes).toString("utf8");
 }
@@ -152,7 +147,7 @@ async function update(
   await context.options.journal.mutate((state, now) => {
     const planning = planningState(state, context);
     operation(planning, state, now);
-    state.metadata[metadataKey(context.options.scope)] = json(planning);
+    state.metadata[metadataKey(context.options.scope)] = durableJSON(planning);
     result = planning;
   });
   if (!result) throw new ExecutionPlanValidationError("Missing planning update");
@@ -184,7 +179,7 @@ async function createContext(options: ExecutionPlanGenerationOptions, mode: Cont
   );
   const descriptor = graphCatalogDescriptor(options.catalog, options.limits);
   const configDigest = durableDigest(
-    json({
+    durableJSON({
       program: [options.program.id, options.program.version],
       mode,
       catalog: descriptor,
@@ -221,7 +216,7 @@ function observation(state: DurableGraphState, current: MaterializedExecutionPla
   return (current?.validated.plan.nodes ?? []).map((node) => {
     const key = current?.nodeKeys[node.id];
     const record = key ? state.nodes[key] : undefined;
-    return json({
+    return durableJSON({
       node: node.id,
       incarnation: key ?? "",
       status: record?.status ?? "missing",
@@ -248,7 +243,7 @@ async function reserve(context: Context): Promise<NonNullable<PlanningState["pen
     {
       role: "user",
       content: durableCanonical(
-        json({
+        durableJSON({
           input: options.input,
           currentRevision: baseRevision,
           currentPlan: current?.validated.plan ?? null,
@@ -289,7 +284,7 @@ function modelId(context: Context, index: number): string {
 }
 function normalizeResponse(response: ModelResponse, maxBytes: number): DurableJSON {
   const content = typeof response.message.content === "string" ? response.message.content : null;
-  return json(
+  return durableJSON(
     responseSchema.parse({
       role: response.message.role,
       content: content === null ? null : bounded(content, maxBytes),
@@ -315,7 +310,7 @@ async function evidence(
 ): Promise<void> {
   await update(context, (_planning, state) => {
     state.evidence.push(
-      json({
+      durableJSON({
         type: "planning.proposal",
         scope: context.options.scope,
         source: context.mode,
@@ -338,7 +333,7 @@ async function interrupt(context: Context, cause: unknown): Promise<never> {
       2048,
     );
     state.evidence.push(
-      json({
+      durableJSON({
         type: "planning.interrupted",
         scope: context.options.scope,
         source: context.mode,
@@ -349,7 +344,7 @@ async function interrupt(context: Context, cause: unknown): Promise<never> {
     );
     if (planning.candidatePending)
       state.evidence.push(
-        json({
+        durableJSON({
           type: "planning.proposal",
           scope: context.options.scope,
           source: context.mode,
@@ -406,26 +401,29 @@ export async function generateExecutionPlan(
   try {
     while (true) {
       const pending = planning.pending ?? (await reserve(context));
-      const output = await options.journal.model(modelId(context, pending.index), json(pending.request), async () =>
-        normalizeResponse(
-          await awaitPlanningOperation(
-            options.services.model(
-              context.planner.provider,
-              pending.request.messages,
-              {
-                tools: [],
-                maxTokens: context.planner.maxOutputTokens,
-                responseFormat: "json",
-                signal: context.signal,
-                callTimeoutMs: context.latency,
-                ...(context.deadline !== undefined ? { deadline: context.deadline } : {}),
-              },
-              options.services.ctx,
+      const output = await options.journal.model(
+        modelId(context, pending.index),
+        durableJSON(pending.request),
+        async () =>
+          normalizeResponse(
+            await awaitPlanningOperation(
+              options.services.model(
+                context.planner.provider,
+                pending.request.messages,
+                {
+                  tools: [],
+                  maxTokens: context.planner.maxOutputTokens,
+                  responseFormat: "json",
+                  signal: context.signal,
+                  callTimeoutMs: context.latency,
+                  ...(context.deadline !== undefined ? { deadline: context.deadline } : {}),
+                },
+                options.services.ctx,
+              ),
+              context.signal,
             ),
-            context.signal,
+            options.limits.maxBytes,
           ),
-          options.limits.maxBytes,
-        ),
       );
       const response = responseSchema.parse(output);
       let validated;
@@ -509,7 +507,7 @@ export async function streamExecutionPlans(
     });
   try {
     const pending = await reserve(context);
-    await options.journal.model(modelId(context, pending.index), json(pending.request), async () => {
+    await options.journal.model(modelId(context, pending.index), durableJSON(pending.request), async () => {
       let terminal = false;
       let terminalUsage: z.infer<typeof streamResultSchema>["usage"] | undefined;
       async function* text(): AsyncGenerator<string> {
@@ -610,7 +608,7 @@ export async function streamExecutionPlans(
       }
       if (!(await readExecutionPlan(options.journal, options.scope)))
         throw new ExecutionPlanValidationError("Planning stream produced no executable plan");
-      return json(streamResultSchema.parse({ terminal: "stop", sealed: true, usage: terminalUsage }));
+      return durableJSON(streamResultSchema.parse({ terminal: "stop", sealed: true, usage: terminalUsage }));
     });
     await seal(context);
   } catch (cause) {

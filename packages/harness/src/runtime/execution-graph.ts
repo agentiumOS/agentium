@@ -22,12 +22,6 @@ import {
   type WorkflowGraphNode,
 } from "@agentium/core";
 import { parseHarnessBudgetState } from "./budget.js";
-import {
-  type ExecutionDriver,
-  type HarnessExecutionServices,
-  HarnessRuntime,
-  type HarnessRuntimeConfig,
-} from "./driver.js";
 import { generateExecutionPlan, streamExecutionPlans } from "./execution-planner.js";
 import {
   ExecutionPlanValidationError,
@@ -47,7 +41,14 @@ import {
   resolveGraphEffectBinding,
   scopeGraphServices,
 } from "./graph-recovery.js";
+import { durableJSON } from "./json.js";
 import { commitExecutionPlan, type MaterializedExecutionPlan, readExecutionPlan } from "./plan-commit.js";
+import {
+  type ExecutionDriver,
+  type HarnessExecutionServices,
+  HarnessRuntime,
+  type HarnessRuntimeConfig,
+} from "./runtime.js";
 
 export interface ExecutionGraphRuntimeOptions {
   program: ExecutionGraphProgram;
@@ -73,9 +74,6 @@ export interface ExecutionGraphResult {
   task: DurableTaskRecord;
   graph: DurableGraphState;
   output?: DurableJSON;
-}
-function json(value: unknown): DurableJSON {
-  return JSON.parse(durableCanonical(value));
 }
 function snapshotProgram(program: ExecutionGraphProgram): ExecutionGraphProgram {
   return {
@@ -155,7 +153,7 @@ function snapshotOptions(options: ExecutionGraphRuntimeOptions): ExecutionGraphR
 function programDescriptor(program: ExecutionGraphProgram): DurableJSON {
   if (!program.id || !program.version || Boolean(program.plan) === Boolean(program.planner))
     throw new TypeError("Execution program requires an id, version and exactly one plan or planner");
-  return json({
+  return durableJSON({
     id: program.id,
     version: program.version,
     ...(program.plan
@@ -248,7 +246,7 @@ export class ExecutionGraphRuntime {
   }
   async create(input: ExecutionGraphTaskOptions): Promise<DurableTaskRecord> {
     this.assertConfiguration();
-    const value = json(input.input);
+    const value = durableJSON(input.input);
     if (input.deadline !== undefined && (!Number.isSafeInteger(input.deadline) || input.deadline < 0))
       throw new TypeError("deadline must be an absolute nonnegative safe integer");
     return this.supervisor.create({
@@ -276,7 +274,11 @@ export class ExecutionGraphRuntime {
       version: this.options.program.version,
       catalogDigest: this.catalogDigest,
       input: task.input ?? null,
-      limits: json({ root: this.rootLimits, validation: this.validation, budgets: this.options.harness.budgets ?? {} }),
+      limits: durableJSON({
+        root: this.rootLimits,
+        validation: this.validation,
+        budgets: this.options.harness.budgets ?? {},
+      }),
       ...(typeof deadline === "number" ? { deadline } : {}),
     };
   }
@@ -325,7 +327,7 @@ export class ExecutionGraphRuntime {
       persistence: {
         update: async (mutate) => {
           const saved = await journal.mutate((draft) => {
-            draft.admission = json(
+            draft.admission = durableJSON(
               mutate(draft.admission === null ? undefined : validateRootExecutionCounts(draft.admission)),
             );
           });
@@ -377,7 +379,7 @@ export class ExecutionGraphRuntime {
         ...(state.budget !== null ? { budgetState: parseHarnessBudgetState(state.budget) } : {}),
         persistBudget: async (budget) => {
           await journal.mutate((draft) => {
-            draft.budget = json(budget);
+            draft.budget = durableJSON(budget);
           });
         },
         invokeTool: async (tool, call, args, ctx, execute) => {
@@ -517,7 +519,7 @@ export class ExecutionGraphRuntime {
         name: node.id,
         run: async (state) => {
           this.assertConfiguration();
-          const outputs = new Map(Object.entries(state).map(([id, value]) => [id, json(value)]));
+          const outputs = new Map(Object.entries(state).map(([id, value]) => [id, durableJSON(value)]));
           const raw = resolvePlanArguments(node, outputs, this.validation.maxDepth);
           const binding = this.bindings.get(node.binding);
           if (!binding) throw new DurableConflictError("Missing retained graph binding");
@@ -526,7 +528,7 @@ export class ExecutionGraphRuntime {
           const output = await journal.node(
             nodeId,
             { id: binding.id, version: binding.version, kind: binding.kind },
-            json(raw),
+            durableJSON(raw),
             async () => {
               root.signal.throwIfAborted();
               const scoped = scopeGraphServices(
@@ -557,15 +559,15 @@ export class ExecutionGraphRuntime {
                   metadata: { executionGraphNodeId: nodeId },
                 });
                 if (result.status !== "completed") throw new Error(result.reason?.message ?? `Agent ${result.status}`);
-                return json(binding.output.parse({ text: result.text, usage: result.usage }));
+                return durableJSON(binding.output.parse({ text: result.text, usage: result.usage }));
               }
               if (binding.kind === "graph")
-                return json(
+                return durableJSON(
                   binding.output.parse(
                     await this.episode(
                       binding.program,
                       `${nodeId}/child`,
-                      json(binding.input.parse(raw)),
+                      durableJSON(binding.input.parse(raw)),
                       services,
                       journal,
                       root,
@@ -574,7 +576,7 @@ export class ExecutionGraphRuntime {
                     ),
                   ),
                 );
-              let current = json(binding.input.parse(raw));
+              let current = durableJSON(binding.input.parse(raw));
               let iteration = 0;
               while (true) {
                 const shouldRun = await journal.decision(`${nodeId}/repeat/${iteration}`, () =>
@@ -595,7 +597,7 @@ export class ExecutionGraphRuntime {
                 );
                 iteration++;
               }
-              return json(binding.output.parse(current));
+              return durableJSON(binding.output.parse(current));
             },
           );
           return { [node.id]: output };
@@ -624,6 +626,6 @@ export class ExecutionGraphRuntime {
       runId: `episode:${durableDigest(scope)}`,
     });
     if (result.status !== "completed") throw new Error(result.reason?.message ?? "Graph episode failed");
-    return json(result.state);
+    return durableJSON(result.state);
   }
 }

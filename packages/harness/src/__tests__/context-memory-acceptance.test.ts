@@ -11,7 +11,6 @@ import { z } from "zod/v3";
 import { continuityContextPolicy, incrementalTaskSummaryPolicy } from "../continuity-policies.js";
 import { agentDriver } from "../drivers.js";
 import { verifiedCompletionPolicy } from "../policies.js";
-import { HarnessRuntime } from "../runtime/driver.js";
 import type { HistoryArchive, HistoryArchiveReference } from "../runtime/history.js";
 import type {
   EvidenceExcerpt,
@@ -21,6 +20,7 @@ import type {
   RecallScope,
   RecallStore,
 } from "../runtime/recall.js";
+import { HarnessRuntime } from "../runtime/runtime.js";
 import { InMemoryHarnessSessionStore } from "../runtime/session-bindings.js";
 import { createHarnessEvalTarget } from "../testing.js";
 

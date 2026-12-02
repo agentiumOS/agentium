@@ -12,7 +12,7 @@ dist
 qdrant_storage/
 .npmrc
 
-docs/
+/docs/
 nl-dashboard/
 demos-local/
 .DS_Store

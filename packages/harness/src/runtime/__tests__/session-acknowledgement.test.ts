@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { type ExecutionDriver, HarnessRuntime } from "../driver.js";
+import { type ExecutionDriver, HarnessRuntime } from "../runtime.js";
 import type { HarnessSessionLease, HarnessSessionStore } from "../session-bindings.js";
 
 const start = { identity: { tenantId: "tenant", userId: "user" }, sessionId: "ack" };

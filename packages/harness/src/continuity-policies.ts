@@ -7,8 +7,8 @@ import {
 } from "@agentium/core";
 import { z } from "zod/v3";
 import type { ContextPolicy } from "./runtime/context-policy.js";
-import type { HarnessExecutionServices } from "./runtime/driver.js";
 import { evidenceKey, type RecallPolicy, type RecallResult, serializedBytes } from "./runtime/recall.js";
+import type { HarnessExecutionServices } from "./runtime/runtime.js";
 import type { TaskSummaryPolicy, TaskSummaryRecord } from "./runtime/task-summary.js";
 
 export type IncrementalTaskSummaryPolicyOptions = {

@@ -1,7 +1,7 @@
 import type { ModelProvider } from "@agentium/core";
 import { describe, expect, it } from "vitest";
 import { HarnessBudgetLedger } from "../budget.js";
-import { type ExecutionDriver, HarnessRuntime } from "../driver.js";
+import { type ExecutionDriver, HarnessRuntime } from "../runtime.js";
 
 describe("durable root budget accounting", () => {
   it("restores completed charges and deduplicates the same logical tool admission", () => {
