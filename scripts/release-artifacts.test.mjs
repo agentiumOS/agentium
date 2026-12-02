@@ -698,36 +698,88 @@ test("an upload with an uncertain response remains unknown when visibility recon
   assert.equal(outcomes.packages[0].reason, "publish_unconfirmed");
 });
 
-for (const registryFailure of ["mismatch", "unknown"]) {
-  test(`registry visibility polling halts on ${registryFailure} without retrying upload`, async (t) => {
-    const { options, manifestSha256 } = await packedFixture(t);
-    const clock = reconciliationClock();
-    let uploads = 0;
-    let readsAfterUpload = 0;
-    const { execute, lookup } = registryExecutor(
-      options,
-      async () => {
-        if (!uploads || ++readsAfterUpload < 2) throw missingVersion();
-        if (registryFailure === "unknown") throw new Error("Registry request failed");
-        return "sha512-different";
-      },
-      async () => {
-        uploads++;
-        return { stdout: "accepted" };
-      },
-    );
-    await assert.rejects(
-      publishRelease({ ...options, manifestSha256, execute, lookup, ...clock }),
-      registryFailure === "mismatch" ? /integrity_mismatch/i : /registry_unavailable/i,
-    );
-    assert.equal(uploads, 1);
-    assert.equal(readsAfterUpload, 2);
-    assert.equal(clock.waits.length, 1);
-    const outcomes = JSON.parse(await readFile(join(options.directory, "outcomes.json"), "utf8"));
-    assert.equal(outcomes.packages[0].status, registryFailure === "mismatch" ? "failed" : "unknown");
-    assert.equal(outcomes.packages[1].status, "missing");
-  });
-}
+test("registry visibility polling halts on a byte mismatch without retrying upload", async (t) => {
+  const { options, manifestSha256 } = await packedFixture(t);
+  const clock = reconciliationClock();
+  let uploads = 0;
+  let readsAfterUpload = 0;
+  const { execute, lookup } = registryExecutor(
+    options,
+    async () => {
+      if (!uploads || ++readsAfterUpload < 2) throw missingVersion();
+      return "sha512-different";
+    },
+    async () => {
+      uploads++;
+      return { stdout: "accepted" };
+    },
+  );
+  await assert.rejects(
+    publishRelease({ ...options, manifestSha256, execute, lookup, ...clock }),
+    /integrity_mismatch/i,
+  );
+  assert.equal(uploads, 1);
+  assert.equal(readsAfterUpload, 2);
+  assert.equal(clock.waits.length, 1);
+  const outcomes = JSON.parse(await readFile(join(options.directory, "outcomes.json"), "utf8"));
+  assert.equal(outcomes.packages[0].status, "failed");
+  assert.equal(outcomes.packages[1].status, "missing");
+});
+
+test("a registry read failure after an accepted upload keeps polling until the version verifies", async (t) => {
+  const { options, manifest, manifestSha256 } = await packedFixture(t);
+  const clock = reconciliationClock();
+  let uploads = 0;
+  let readsAfterUpload = 0;
+  const { execute, lookup } = registryExecutor(
+    options,
+    async (name) => {
+      if (name.startsWith("@agentium/harness@")) return manifest.packages[1].integrity;
+      if (!uploads) throw missingVersion();
+      readsAfterUpload++;
+      if (readsAfterUpload === 1) throw missingVersion();
+      if (readsAfterUpload < 4) throw new Error("Registry request failed");
+      return manifest.packages[0].integrity;
+    },
+    async () => {
+      uploads++;
+      return { stdout: "accepted" };
+    },
+  );
+  const outcomes = await publishRelease({ ...options, manifestSha256, execute, lookup, ...clock });
+  assert.equal(uploads, 1);
+  assert.equal(readsAfterUpload, 4);
+  assert.equal(clock.waits.length, 3);
+  assert.equal(outcomes.packages[0].status, "verified_published");
+  assert.equal(outcomes.packages[0].action, "published");
+});
+
+test("a registry that stays unavailable after an upload stops at the deadline without retrying upload", async (t) => {
+  const { options, manifestSha256 } = await packedFixture(t);
+  const clock = reconciliationClock();
+  let uploads = 0;
+  const { execute, lookup } = registryExecutor(
+    options,
+    async () => {
+      if (!uploads) throw missingVersion();
+      throw new Error("Registry request failed");
+    },
+    async () => {
+      uploads++;
+      return { stdout: "accepted" };
+    },
+  );
+  await assert.rejects(
+    publishRelease({ ...options, manifestSha256, execute, lookup, ...clock, reconciliationIntervalMs: 70_000 }),
+    /registry_unavailable/i,
+  );
+  assert.equal(uploads, 1);
+  assert.equal(clock.now(), 180_000);
+  const outcomes = JSON.parse(await readFile(join(options.directory, "outcomes.json"), "utf8"));
+  assert.equal(outcomes.packages[0].status, "unknown");
+  assert.equal(outcomes.packages[0].reason, "registry_unavailable");
+  assert.equal(outcomes.packages[1].status, "missing");
+});
 
 test("registry reads use the remaining reconciliation budget instead of extending the deadline", async (t) => {
   const { options, manifest, manifestSha256 } = await packedFixture(t);

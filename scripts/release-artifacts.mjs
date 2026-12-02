@@ -535,8 +535,13 @@ export async function publishRelease(options) {
     const deadline = now() + reconciliationTimeoutMs;
     const remainingMs = () => Math.max(0, deadline - now());
     let state = await registryState(entry, lookup, download, reconciliationTimeoutMs === 0 ? undefined : remainingMs);
-    // An accepted upload may precede registry visibility. Poll reads only; never retry the upload here.
-    while ((state.status === "missing" || state.reason === "registry_tarball_pending") && remainingMs() > 0) {
+    // An accepted upload may precede registry visibility, and the registry can briefly fail reads
+    // for a version it has just accepted. Poll reads only; never retry the upload here.
+    const pending = (current) =>
+      current.status === "missing" ||
+      current.reason === "registry_tarball_pending" ||
+      current.reason === "registry_unavailable";
+    while (pending(state) && remainingMs() > 0) {
       outcomes.packages[index] = {
         ...outcomes.packages[index],
         status: "unknown",
