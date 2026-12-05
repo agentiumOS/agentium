@@ -58,6 +58,10 @@ export class BrowserProvider {
   private pages: Map<string, any> = new Map();
   private activeTabId = "tab-0";
   private tabCounter = 0;
+  /** Tabs that were active before the current one, oldest first. */
+  private tabHistory: string[] = [];
+  /** Tabs the site opened that nobody has asked about yet. */
+  private openedTabs: string[] = [];
   private _viewport: { width: number; height: number };
   private _videoDir?: string;
   private _humanize?: Required<HumanizeConfig>;
@@ -145,9 +149,7 @@ export class BrowserProvider {
       this.context = contexts.length > 0 ? contexts[0] : await this.browser.newContext({ viewport: this._viewport });
       const existingPages = this.context.pages();
       this.page = existingPages.length > 0 ? existingPages[0] : await this.context.newPage();
-      this.tabCounter = 0;
-      this.activeTabId = "tab-0";
-      this.pages.set("tab-0", this.page);
+      this.adoptFirstTab();
       this.watchContext();
       return;
     }
@@ -250,9 +252,7 @@ export class BrowserProvider {
     // A persistent context opens with one blank page already.
     this.page = this.context.pages()[0] ?? (await this.context.newPage());
     await this.identify(this.page);
-    this.tabCounter = 0;
-    this.activeTabId = "tab-0";
-    this.pages.set("tab-0", this.page);
+    this.adoptFirstTab();
     this.watchContext();
   }
 
@@ -328,6 +328,10 @@ export class BrowserProvider {
     this.context.on("page", (page: any) => {
       this.watchDownloads(page);
       void this.identify(page);
+      // A link, script or popup opened this tab. `newTab` takes its own tabs back out.
+      const known = this.pages.size;
+      const tabId = this.registerTab(page);
+      if (this.pages.size > known) this.openedTabs.push(tabId);
     });
     // The browser decides "download or page?" when the response headers
     // arrive, so a navigation is tracked from the request until then.
@@ -1472,13 +1476,70 @@ export class BrowserProvider {
 
   // ── Multi-Tab / Parallel Browsing ────────────────────────────────────
 
+  private adoptFirstTab(): void {
+    this.tabCounter = 0;
+    this.activeTabId = "tab-0";
+    this.tabHistory = [];
+    this.openedTabs = [];
+    this.pages.set("tab-0", this.page);
+    const first = this.page;
+    first.on?.("close", () => this.forgetTab("tab-0", first));
+  }
+
+  /** Give a page a tab ID, or return the one it has. */
+  private registerTab(page: any): string {
+    for (const [id, known] of this.pages) if (known === page) return id;
+    this.tabCounter++;
+    const tabId = `tab-${this.tabCounter}`;
+    this.pages.set(tabId, page);
+    page.on?.("close", () => this.forgetTab(tabId, page));
+    return tabId;
+  }
+
+  /** Drop a closed tab. When it was the active one, the tab used before it becomes active. */
+  private forgetTab(tabId: string, page: unknown): void {
+    // A late close event from an earlier launch must not drop a tab that reuses its ID.
+    if (this.pages.get(tabId) !== page) return;
+    this.pages.delete(tabId);
+    this.tabHistory = this.tabHistory.filter((id) => id !== tabId);
+    this.openedTabs = this.openedTabs.filter((id) => id !== tabId);
+    if (this.activeTabId !== tabId) return;
+    const next = this.tabHistory.pop() ?? this.pages.keys().next().value;
+    if (next === undefined) return;
+    this.activeTabId = next;
+    this.page = this.pages.get(next);
+  }
+
+  /** IDs of the tabs the site opened since the last call. Tabs made with `newTab` are not included. */
+  takeOpenedTabs(): string[] {
+    return this.openedTabs.splice(0);
+  }
+
+  /** Wait for a tab to finish its first load. Resolves quietly when it takes longer than `timeoutMs`. */
+  async waitForTab(tabId: string, timeoutMs = 15_000): Promise<void> {
+    const page = this.pages.get(tabId);
+    if (!page) throw new Error(`Tab "${tabId}" not found`);
+    await page.waitForLoadState("domcontentloaded", { timeout: timeoutMs }).catch(() => {});
+  }
+
+  /** The active tab, as a Playwright `Page`. */
+  get activePage(): any {
+    this.ensurePage();
+    return this.page;
+  }
+
+  /** The Playwright `BrowserContext` every tab belongs to. */
+  get browserContext(): any {
+    this.ensureContext();
+    return this.context;
+  }
+
   async newTab(url?: string): Promise<string> {
     this.ensureContext();
     const newPage = await this.context.newPage();
     await this.identify(newPage);
-    this.tabCounter++;
-    const tabId = `tab-${this.tabCounter}`;
-    this.pages.set(tabId, newPage);
+    const tabId = this.registerTab(newPage);
+    this.openedTabs = this.openedTabs.filter((id) => id !== tabId);
 
     if (url) {
       await newPage.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
@@ -1489,6 +1550,10 @@ export class BrowserProvider {
   async switchTab(tabId: string): Promise<void> {
     const targetPage = this.pages.get(tabId);
     if (!targetPage) throw new Error(`Tab "${tabId}" not found`);
+    if (tabId !== this.activeTabId) {
+      this.tabHistory = this.tabHistory.filter((id) => id !== tabId);
+      this.tabHistory.push(this.activeTabId);
+    }
     this.page = targetPage;
     this.activeTabId = tabId;
     await this.page.bringToFront();
@@ -1500,15 +1565,7 @@ export class BrowserProvider {
     if (!targetPage) throw new Error(`Tab "${tabId}" not found`);
 
     await targetPage.close();
-    this.pages.delete(tabId);
-
-    if (this.activeTabId === tabId) {
-      const firstRemaining = this.pages.entries().next().value;
-      if (firstRemaining) {
-        this.activeTabId = firstRemaining[0];
-        this.page = firstRemaining[1];
-      }
-    }
+    this.forgetTab(tabId, targetPage);
   }
 
   async visibleText(maxChars = 2000): Promise<string> {

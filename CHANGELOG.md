@@ -1,5 +1,35 @@
 # Changelog
 
+## [4.14.0] - 2026-12-05
+
+Every option below is off until you set it. A `BrowserAgent` that sets none of them runs as it did in 4.13.1, with the two differences listed under Changed.
+
+### Added
+- **`structuredOutput` on `BrowserAgent`**, as on core `Agent`. The planner is shown the schema and its `done` answer is checked against it. A valid answer is returned as `result.structured`, typed from the schema, and `result.result` is its JSON text. An answer that does not match is refused and the planner is told which fields are wrong; after `structuredOutputRetries` more tries (default 2) the run ends with `success: false` and `result.structuredError`. `run(task, { structuredOutput })` sets a schema for one run. It needs the `"vision"` planner.
+- **Action hooks.** `hooks.beforeAction(ctx, action)` can refuse an action with `{ refuse }` or run another with `{ replace }`. `hooks.afterAction(ctx, action, outcome)` can change what the planner reads. Both see every action, including `initialActions`, `done` and `fail`, and get the active Playwright `Page`. `hooks.beforeRun`, `hooks.afterRun` and `hooks.onError` match core `AgentHooks`.
+- **`blockActions`** refuses actions by rule (`{ action, match?, message }`) without a hook, and **`allowFail: false`** refuses the `fail` action.
+- **`followNewTabs`** switches to a tab an action opened and tells the planner which tab it left. A new tab on a host the domain rules exclude is closed.
+- **`setup`** runs your own Playwright code after `startUrl` loads and before `initialActions`, with `{ page, context, browser, typeCredential, signal }`. Return `{ note }` to tell the planner what you did. A throw ends the run with `setup failed: <message>`. `setupOnReuse` runs it again on a reused `keepAlive` browser.
+- **`result.initialActions`** reports how each initial action ended, and **`initialActionsPolicy: "stop"`** ends the run at the first failure.
+- **`result.checkpoints`** lists every saved checkpoint as `{ name, value, step, at }`, on every result including failed runs. **`checkpointSchema`** refuses a checkpoint value that does not match, without using up `maxFailures`. New event: `browser.checkpoint`.
+- **Model options on `BrowserAgent`**: `temperature` (default 0.1), `maxTokens` (default 1024, or 4096 with `structuredOutput`), `reasoning` and `providerOptions`, applied to planner calls.
+- **`withDefaults(model, defaults)` in `@agentium/core`** wraps any model so every call starts from `maxTokens`, `temperature`, `topP`, `reasoning` and `providerOptions` defaults. An option the call sets itself wins. `ProviderOptions` is now exported from `@agentium/core`.
+- **`result.costs` on `BrowserRunOutput`**, the same snapshot as core `RunOutput.costs`, when a `costTracker` is set or the caller has accounting on. The agent logs one warning when calls in a run could not be priced.
+- **`logger`** sends every `BrowserAgent` log line to your own logger, prefixed `[BrowserAgent:<name>]`. **`logDoneResult`** shortens or drops the final answer in logs; with `structuredOutput` the answer is not logged unless you set it to `true`.
+- **GPT-6.1 Terra prices** in the reviewed catalog (global region; standard, priority and flex tiers; long-context band), read from OpenAI's pricing page on 2026-12-05. Catalog version `2026-12-05.1`.
+- Browser tests that run a real Chromium against a local site. CI installs Chromium and requires them.
+
+### Changed
+- **Tabs the site opens are now registered.** A tab opened by a link, script or popup gets a tab ID and appears in the planner's **Open tabs** list, where before only tabs the agent opened did. The agent stays on its current tab unless `followNewTabs` is on.
+- **When the active tab closes, the tab used before it becomes active**, where before the first remaining tab did. A tab the page closes itself is now removed from the tab list.
+- A `done` result that arrives as a JSON value in place of text is kept as its JSON text. Before, it was returned as a non-string `result`.
+- When a planner response is cut off at `maxTokens`, the planner is told so on its next step and a warning is logged.
+- `BrowserAgent.run()` now cancels its pending approvals when the run ends with a `costTracker` set, as it already did without one.
+- `BrowserRunOutput.checkpoints` is a required field of the type. Code that builds a `BrowserRunOutput` by hand, such as a test double, needs `checkpoints: []`.
+
+### Known limitation
+- The reviewed pricing catalog's `validUntil` is 2026-11-08. Until it is reviewed again, the built-in catalog prices nothing, and `result.costs` reports those calls as unpriced. Pass a catalog with a current `validUntil` to `CostTracker` to price calls now.
+
 ## [4.13.1] - 2026-12-02
 
 4.13.0 reached npm only as `@agentium/core`; its publication stopped before the other nine packages. 4.13.1 publishes all ten packages and contains everything listed under 4.13.0, plus the fix below. Use 4.13.1 for every package.

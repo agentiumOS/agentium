@@ -1,17 +1,30 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { basename, join, resolve } from "node:path";
-import type { ChatMessage, CostTracker, ModelProvider, TokenUsage, ToolDef } from "@agentium/core";
+import type {
+  AgentiumSchema,
+  ChatMessage,
+  CostTracker,
+  ModelProvider,
+  ProviderOptions,
+  ReasoningConfig,
+  SchemaOutput,
+  TokenUsage,
+  ToolDef,
+} from "@agentium/core";
 import {
   ApprovalManager,
   choice,
+  convertJsonSchema,
   EventBus,
   getAccountingContext,
+  getRunCostSnapshot,
   jev,
   Logger,
   MemoryManager,
   meteredGenerate,
   RunContext,
+  safeParseSchema,
   ToolExecutor,
   withAccountingContext,
 } from "@agentium/core";
@@ -41,13 +54,21 @@ import type {
   AgentOutput,
   AxElement,
   BrowserAction,
+  BrowserActionBlock,
+  BrowserActionContext,
+  BrowserActionOutcome,
   BrowserAgentConfig,
+  BrowserAgentHooks,
+  BrowserCheckpoint,
+  BrowserControls,
   BrowserDialog,
   BrowserJudgement,
+  BrowserLogger,
   BrowserPlanner,
   BrowserRunOpts,
   BrowserRunOutput,
   BrowserStep,
+  BrowserStructuredError,
   DomElement,
   DomScrollContext,
   SearchEngine,
@@ -60,9 +81,53 @@ interface RunState {
   ctx: RunContext;
   /** Value of the last `checkpoint` action. */
   checkpoint?: unknown;
+  /** Every saved checkpoint, oldest first. */
+  checkpoints: BrowserCheckpoint[];
+  /** Index the action now running has, or would have, in `steps`. */
+  step: number;
+  /** How each of the `initialActions` ended. */
+  initialActions?: NonNullable<BrowserRunOutput["initialActions"]>;
   /** Page work a dialog interrupted. It finishes once the dialog is answered. */
   stalled: Promise<void> | null;
 }
+
+/** What it takes to run one action. */
+interface ActionEnv {
+  browser: BrowserProvider;
+  run: RunState;
+  ctx: RunContext;
+  executor: ToolExecutor;
+  actionHistory: string[];
+  steps: BrowserStep[];
+}
+
+/** How one action went through the checks, the hooks and the page. */
+interface Performed {
+  /** The action that ran: the planner's, or the one a hook put in its place. */
+  action: BrowserAction;
+  outcome: BrowserActionOutcome;
+  /** `done` or `fail` passed the checks. The loop ends the run. */
+  terminal?: boolean;
+  /** A rule or a hook refused the action, so it did not run. */
+  refused?: boolean;
+  /** The action or a hook failed. Counts towards `maxFailures`. */
+  failed?: boolean;
+  dialogOpened?: boolean;
+  guardBlocked?: boolean;
+  /** Lines the planner must read on its next step. */
+  notes: string[];
+}
+
+/** How a run ends. */
+interface RunOutcome {
+  result: string;
+  success: boolean;
+  structured?: unknown;
+  structuredError?: BrowserStructuredError;
+}
+
+/** The `structured` type for a schema; `unknown` when the agent has none. */
+type StructuredOf<S extends AgentiumSchema> = [S] extends [never] ? unknown : SchemaOutput<S>;
 
 /** What the planner is shown at the start of a step. */
 interface Observation {
@@ -80,6 +145,9 @@ interface Observation {
 /** Actions that do not touch the page, so they still work while a dialog freezes it. */
 const WORKS_DURING_DIALOG = new Set<BrowserAction["action"]>(["dialog", "wait", "checkpoint", "tool"]);
 
+/** Actions that can make the site open a tab. */
+const CAN_OPEN_TAB = new Set<BrowserAction["action"]>(["click", "type", "send_keys", "select_dropdown", "evaluate"]);
+
 /** Actions whose output is the point: the planner reads it on the next step. */
 const OUTPUT_FOR_PLANNER = new Set<BrowserAction["action"]>([
   "extract",
@@ -92,7 +160,7 @@ const OUTPUT_FOR_PLANNER = new Set<BrowserAction["action"]>([
   "tool",
 ]);
 
-export class BrowserAgent {
+export class BrowserAgent<S extends AgentiumSchema = never> {
   readonly name: string;
   readonly eventBus: EventBus;
 
@@ -153,14 +221,32 @@ export class BrowserAgent {
   private jevProvider: ModelProvider | null = null;
   private costTracker: CostTracker | null;
   private memoryManager: MemoryManager | null = null;
-  private logger: Logger;
+  private logger: BrowserLogger;
+  private structuredOutput?: AgentiumSchema;
+  private structuredOutputRetries: number;
+  private temperature?: number;
+  private maxTokens?: number;
+  private reasoning?: ReasoningConfig;
+  private providerOptions?: ProviderOptions;
+  private hooks?: BrowserAgentHooks;
+  private blockActions: BrowserActionBlock[];
+  private allowFail: boolean;
+  private checkpointSchema?: AgentiumSchema;
+  private followNewTabs: boolean;
+  private setup?: BrowserAgentConfig["setup"];
+  private setupOnReuse: boolean;
+  private initialActionsPolicy: "continue" | "stop";
+  private logDoneResult?: boolean | number;
+  /** Outputs of runs that ended in an error. `afterRun` skips them; `onError` already ran. */
+  private errored = new WeakSet<BrowserRunOutput>();
+  private warnedUnpriced = false;
 
   /** Access the MemoryManager (if memory is configured). */
   get memory(): MemoryManager | null {
     return this.memoryManager;
   }
 
-  constructor(config: BrowserAgentConfig) {
+  constructor(config: BrowserAgentConfig<S>) {
     this.name = config.name;
     this.model = config.model;
     this.pageExtractionLLM = config.pageExtractionLLM ?? null;
@@ -217,20 +303,44 @@ export class BrowserAgent {
     this.maxActionChoices = config.maxActionChoices ?? DEFAULT_MAX_ACTION_CHOICES;
     this.searchEngine = config.searchEngine ?? "duckduckgo";
     this.costTracker = config.costTracker ?? null;
-    this.logger = new Logger({
-      prefix: `BrowserAgent:${config.name}`,
-      level: config.logLevel ?? "silent",
-    });
+    this.logger = config.logger
+      ? prefixedLogger(config.logger, `[BrowserAgent:${config.name}] `)
+      : new Logger({ prefix: `BrowserAgent:${config.name}`, level: config.logLevel ?? "silent" });
+    this.structuredOutput = config.structuredOutput;
+    this.structuredOutputRetries = Math.max(0, config.structuredOutputRetries ?? 2);
+    this.temperature = config.temperature;
+    this.maxTokens = config.maxTokens;
+    this.reasoning = config.reasoning;
+    this.providerOptions = config.providerOptions;
+    this.hooks = config.hooks;
+    this.blockActions = config.blockActions ?? [];
+    this.allowFail = config.allowFail ?? true;
+    this.checkpointSchema = config.checkpointSchema;
+    this.followNewTabs = config.followNewTabs ?? false;
+    this.setup = config.setup;
+    this.setupOnReuse = config.setupOnReuse ?? false;
+    this.initialActionsPolicy = config.initialActionsPolicy ?? "continue";
+    this.logDoneResult = config.logDoneResult;
+    if (this.structuredOutput && this.planner === "jev") {
+      throw new Error(
+        'structuredOutput needs the "vision" planner: Jev picks actions and cannot write a structured answer.',
+      );
+    }
 
     if (config.memory) {
       this.memoryManager = new MemoryManager(config.memory);
     }
   }
 
-  async run(task: string, opts?: BrowserRunOpts): Promise<BrowserRunOutput> {
+  /** With a `structuredOutput` schema for this run, `structured` has that schema's type. */
+  run<R extends AgentiumSchema>(
+    task: string,
+    opts: BrowserRunOpts & { structuredOutput: R },
+  ): Promise<BrowserRunOutput<SchemaOutput<R>>>;
+  run(task: string, opts?: BrowserRunOpts): Promise<BrowserRunOutput<StructuredOf<S>>>;
+  async run(task: string, opts?: BrowserRunOpts): Promise<BrowserRunOutput<any>> {
     const parent = getAccountingContext();
     const tracker = this.costTracker ?? parent?.tracker;
-    if (!tracker) return this.runAccounted(task, opts);
     const ctx =
       opts?.context ??
       new RunContext({
@@ -242,6 +352,29 @@ export class BrowserAgent {
         executionPolicy: this.executionPolicy,
         eventBus: this.eventBus,
       });
+    const finish = async (): Promise<BrowserRunOutput> => {
+      const output = await this.runAccounted(task, opts, ctx);
+      const scope = tracker ? getAccountingContext() : undefined;
+      if (scope) {
+        output.costs = await getRunCostSnapshot(scope);
+        if (output.costs.status === "available" && output.costs.unpricedCount > 0 && !this.warnedUnpriced) {
+          this.warnedUnpriced = true;
+          this.logger.warn(
+            `${output.costs.unpricedCount} model call(s) in this run could not be priced, so costs.total leaves them out. Either the model is not in the cost catalog or the catalog's validUntil date has passed. Pass a current catalog to your CostTracker.`,
+            { model: this.model.modelId },
+          );
+        }
+      }
+      if (this.hooks?.afterRun && !this.errored.has(output)) {
+        try {
+          await this.hooks.afterRun(ctx, output);
+        } catch (e: any) {
+          this.logger.warn("afterRun hook failed", { error: e?.message });
+        }
+      }
+      return output;
+    };
+    if (!tracker) return finish();
     return withAccountingContext(
       {
         ...parent,
@@ -255,36 +388,32 @@ export class BrowserAgent {
         agentName: this.name,
         eventBus: this.eventBus,
       },
-      () => this.runAccounted(task, { ...opts, context: ctx }),
+      finish,
     );
   }
 
-  private async runAccounted(task: string, opts?: BrowserRunOpts): Promise<BrowserRunOutput> {
+  private async runAccounted(
+    task: string,
+    opts: BrowserRunOpts | undefined,
+    ctx: RunContext,
+  ): Promise<BrowserRunOutput> {
     const startTime = Date.now();
     const maxSteps = opts?.maxSteps ?? this.maxSteps;
-    const sessionId = opts?.context?.sessionId ?? opts?.sessionId ?? `browser_${startTime}`;
-    const userId = opts?.context?.userId ?? opts?.userId;
-    const ctx =
-      opts?.context ??
-      new RunContext({
-        sessionId,
-        userId,
-        tenantId: opts?.tenantId,
-        signal: opts?.signal,
-        runMode: opts?.runMode,
-        executionPolicy: this.executionPolicy,
-        eventBus: this.eventBus,
-      });
+    const sessionId = ctx.sessionId;
+    const userId = ctx.userId;
+    const schema = opts?.structuredOutput ?? this.structuredOutput;
     const executor = new ToolExecutor(this.tools, {
       approvalManager: this.approvalManager ?? undefined,
       executionPolicy: this.executionPolicy,
       agentName: this.name,
     });
     const steps: BrowserStep[] = [];
-    const run: RunState = { task, ctx, extractedContent: [], stalled: null };
+    const run: RunState = { task, ctx, extractedContent: [], checkpoints: [], step: 0, stalled: null };
     const actionHistory: string[] = [];
     let lastExtractResult: string | undefined;
     let consecutiveFailures = 0;
+    /** `done` answers that did not match the schema so far. */
+    let structuredMisses = 0;
     let lastActionWasScreenshot = false;
 
     const loop = new LoopDetector();
@@ -322,11 +451,14 @@ export class BrowserAgent {
       useVision: this.useVision,
       useDOM: this.useDOM,
       useThinking: this.useThinking,
+      structuredOutput: schema && convertJsonSchema(schema).schema,
+      checkpointSchema: this.checkpointSchema && convertJsonSchema(this.checkpointSchema).schema,
+      allowFail: this.allowFail,
     });
 
     if (this.keepAlive && this.running) {
       // One kept-alive browser has one page: a second run would drive it at the same time.
-      return {
+      const busy: BrowserRunOutput = {
         result: "Error: this keepAlive agent is already running a task. Wait for it to finish.",
         success: false,
         steps,
@@ -334,15 +466,24 @@ export class BrowserAgent {
         finalScreenshot: Buffer.alloc(0),
         durationMs: Date.now() - startTime,
         extractedContent: run.extractedContent,
+        checkpoints: run.checkpoints,
       };
+      this.errored.add(busy);
+      return busy;
     }
     const reused = this.keepAlive ? this.session : null;
     const browser = reused ?? new BrowserProvider();
     if (this.keepAlive) this.running = true;
+    const env: ActionEnv = { browser, run, ctx, executor, actionHistory, steps };
 
     try {
       if (ctx.signal?.aborted) throw new Error("Browser run cancelled");
       if (ctx.runMode === "plan") throw new Error("Native browser operations are not supported in plan mode");
+      if (schema && this.planner === "jev") throw new Error('structuredOutput needs the "vision" planner');
+      if (this.hooks?.beforeRun) {
+        await this.hooks.beforeRun(ctx);
+        if (ctx.signal?.aborted) throw new Error("Browser run cancelled");
+      }
       if (reused) {
         this.logger.info("Reusing the kept-alive browser");
       } else {
@@ -385,12 +526,41 @@ export class BrowserAgent {
         if (arrived) await this.untilDialog(browser, run, this.navigationHealthCheck(browser, startUrl));
       }
 
+      // ── Run the caller's own setup code ────────────────────────
+      if (this.setup && (!reused || this.setupOnReuse)) {
+        const failure = await this.runSetup(env);
+        if (failure !== undefined) {
+          this.logger.warn("setup failed", { error: failure });
+          return await this.finalize(browser, steps, startTime, opts, run, {
+            result: `setup failed: ${failure}`,
+            success: false,
+          });
+        }
+      }
+
       // ── Run initialActions (no LLM cost) ───────────────────────
-      for (const ia of reused ? [] : this.initialActions) {
-        try {
-          await this.untilDialog(browser, run, this.executeAction(browser, ia, actionHistory, run, ctx, executor));
-        } catch (e: any) {
-          this.logger.warn("initialAction failed", { action: ia, error: e?.message });
+      const initialActions = reused ? [] : this.initialActions;
+      if (initialActions.length > 0) run.initialActions = [];
+      for (const ia of initialActions) {
+        const { action: ran, outcome, notes } = await this.performAction(env, ia, "initialAction");
+        const summary = this.mask(summarizeAction(ran as unknown as Record<string, unknown>));
+        const error = outcome.ok ? undefined : this.mask(outcome.error ?? outcome.output ?? "unknown");
+        run.initialActions?.push({
+          action: ran,
+          ok: outcome.ok,
+          ...(outcome.ok && outcome.output !== undefined && { output: this.mask(outcome.output) }),
+          ...(error !== undefined && { error }),
+        });
+        // The planner never saw this action, so a note about it names it.
+        for (const note of notes) actionHistory.push(`(initial action "${summary}": ${this.mask(note)})`);
+        if (!outcome.ok) {
+          this.logger.warn("initialAction failed", { action: ia, error });
+          if (this.initialActionsPolicy === "stop") {
+            return await this.finalize(browser, steps, startTime, opts, run, {
+              result: `Initial action ${run.initialActions?.length} (${summary}) failed: ${error}`,
+              success: false,
+            });
+          }
         }
         await this.sleep(this.waitAfterAction);
       }
@@ -403,6 +573,9 @@ export class BrowserAgent {
         const strayed = await this.enforceUrlGuard(browser);
         if (strayed) actionHistory.push(`(${strayed})`);
         for (const notice of browser.takeNotices()) actionHistory.push(`(${this.mask(notice)})`);
+        // A tab the site opened after the last action was recorded.
+        const lateTab = await this.followOpenedTab(browser);
+        if (lateTab) actionHistory.push(`(${lateTab})`);
 
         // ── Observe the page, unless a dialog has frozen it ────
         const wantVision = this.shouldCaptureVision(step, lastActionWasScreenshot);
@@ -495,7 +668,7 @@ export class BrowserAgent {
           envelope = planned.envelope;
         } else {
           const messages = this.buildMessages(systemPrompt, historyTurns, userText, wantVision ? screenshot : null);
-          const { response } = await this.callModelWithFallback(messages, opts?.apiKey, ctx.signal);
+          const { response } = await this.callModelWithFallback(messages, opts?.apiKey, ctx.signal, !!schema);
           if (!response) {
             consecutiveFailures++;
             actionHistory.push(`(model call failed — retrying, ${consecutiveFailures}/${this.maxFailures})`);
@@ -507,6 +680,10 @@ export class BrowserAgent {
 
           const raw = typeof response.message.content === "string" ? response.message.content : "";
           envelope = this.parseEnvelope(raw);
+          if (!envelope && response.finishReason === "length") {
+            actionHistory.push("(your last response was cut off at the output-token limit — answer more briefly)");
+            this.logger.warn("Planner response was cut off at maxTokens. Raise maxTokens if this repeats.");
+          }
         }
 
         if (ctx.signal?.aborted) throw new Error("Browser run cancelled");
@@ -537,20 +714,27 @@ export class BrowserAgent {
           this.maxActionsPerStep,
         );
 
-        let didTerminate: { result: string; success: boolean } | null = null;
+        // A `done` result that arrived as JSON, not text, is kept as its JSON text.
+        for (const planned of actions) {
+          if (planned?.action === "done" && typeof planned.result !== "string") {
+            planned.result = JSON.stringify(planned.result ?? null);
+          }
+        }
+
+        let didTerminate: RunOutcome | null = null;
         let didNavigate = false;
         lastActionWasScreenshot = false;
 
         for (let ai = 0; ai < actions.length; ai++) {
           if (ctx.signal?.aborted) throw new Error("Browser run cancelled");
-          const action = actions[ai];
-
-          let summary = summarizeAction(action as unknown as Record<string, unknown>);
+          const planned = actions[ai];
+          let summary =
+            this.doneSummary(planned, !!schema) ?? summarizeAction(planned as unknown as Record<string, unknown>);
           if (this.credentials) summary = this.credentials.mask(summary);
 
           // ── Loop detection ────────────────────────────────────
-          const advice: LoopAdvice = loop.recordAction(action);
-          if (advice.severity === "abort" && action.action !== "done" && action.action !== "fail") {
+          const advice: LoopAdvice = loop.recordAction(planned);
+          if (advice.severity === "abort" && planned.action !== "done" && planned.action !== "fail") {
             this.logger.warn("Loop detector aborting run", { advice });
             actionHistory.push(`⚠ ${advice.message ?? "loop detected — auto-stopping"}`);
             didTerminate = {
@@ -563,60 +747,69 @@ export class BrowserAgent {
 
           actionHistory.push(summary);
           this.logger.info(`Step ${step + 1}.${ai + 1}: ${summary}`);
-          this.eventBus.emit("browser.action", { action });
+          this.eventBus.emit("browser.action", { action: planned });
 
-          // Terminal actions.
-          if (action.action === "done") {
-            const result = this.credentials ? this.credentials.mask(action.result) : action.result;
-            didTerminate = { result, success: true };
+          // Checks, hooks, then the page.
+          const performed = await this.performAction(env, planned, "model");
+          const { action, outcome } = performed;
+          for (const note of performed.notes) actionHistory.push(`(${this.mask(note)})`);
+
+          let stepOk = outcome.ok;
+          // A hook's words may quote the page, vault values included.
+          let stepOutput = outcome.output === undefined ? undefined : this.mask(outcome.output);
+          /** The planner must think again before any action left in this step. */
+          let replan = false;
+
+          if (performed.terminal && action.action === "fail") {
+            didTerminate = { result: this.mask(action.reason), success: false };
             break;
           }
-          if (action.action === "fail") {
-            const result = this.credentials ? this.credentials.mask(action.reason) : action.reason;
-            didTerminate = { result, success: false };
-            break;
-          }
-
-          // Execute and track.
-          let stepOk = true;
-          let stepOutput: string | undefined;
-          try {
-            // With a dialog already open the action either answers it or is refused: nothing to race.
-            const frozen = action.action === "dialog" || browser.pendingDialog() !== null;
-            const work = this.executeAction(browser, action, actionHistory, run, ctx, executor);
-            const ran = frozen ? { value: await work } : await this.untilDialog(browser, run, work);
-            const exec = ran?.value;
-            const blocked = ran ? await this.enforceUrlGuard(browser) : undefined;
-            if (!ran) {
-              const opened = browser.pendingDialog();
-              stepOutput = `A ${opened?.type ?? "JavaScript"} dialog opened: "${opened?.message ?? ""}". The page is frozen until it is answered.`;
-              didNavigate = true;
-            } else if (blocked) {
-              stepOk = false;
-              stepOutput = blocked;
-              actionHistory.push(`(${blocked})`);
-              didNavigate = true;
-            } else {
-              stepOutput = exec?.output;
-              if (exec?.didNavigate) {
-                didNavigate = true;
-                await this.untilDialog(browser, run, this.navigationHealthCheck(browser, pageInfo.url));
-              }
-              if (exec?.output && OUTPUT_FOR_PLANNER.has(action.action)) lastExtractResult = exec.output;
+          if (performed.terminal && action.action === "done") {
+            const answer = schema ? this.checkStructured(schema, action.result) : null;
+            if (!answer) {
+              didTerminate = { result: this.mask(action.result), success: true };
+              break;
             }
-            if (action.action === "screenshot") lastActionWasScreenshot = true;
-          } catch (e: any) {
+            if (answer.ok) {
+              didTerminate = { result: JSON.stringify(answer.value), success: true, structured: answer.value };
+              break;
+            }
+            structuredMisses++;
+            this.logger.warn("done refused: the result does not match structuredOutput", {
+              attempt: structuredMisses,
+              issues: answer.error.issues.length,
+            });
+            if (structuredMisses > this.structuredOutputRetries) {
+              didTerminate = { result: this.mask(action.result), success: false, structuredError: answer.error };
+              break;
+            }
             stepOk = false;
+            stepOutput = `${answer.error.message} Return done again with a corrected result.`;
+            actionHistory.push(`(${stepOutput})`);
+            replan = true;
+          } else if (performed.refused) {
+            actionHistory.push(`(refused: ${this.mask(outcome.output ?? "")})`);
+            replan = true;
+          } else if (performed.failed) {
             consecutiveFailures++;
-            this.logger.warn("Action failed", { action: action.action, error: e?.message, consecutiveFailures });
-            actionHistory.push(`(error: ${e?.message ?? "unknown"})`);
+            this.logger.warn("Action failed", { action: action.action, error: outcome.error, consecutiveFailures });
+            actionHistory.push(`(error: ${this.mask(outcome.error ?? "unknown")})`);
             if (consecutiveFailures > this.maxFailures) {
               didTerminate = {
-                result: `Action ${action.action} failed ${consecutiveFailures} times. Last error: ${e?.message}`,
+                result: `Action ${action.action} failed ${consecutiveFailures} times. Last error: ${outcome.error}`,
                 success: false,
               };
               break;
             }
+          } else {
+            if (outcome.didNavigate) {
+              didNavigate = true;
+              if (!performed.dialogOpened && !performed.guardBlocked) {
+                await this.untilDialog(browser, run, this.navigationHealthCheck(browser, pageInfo.url));
+              }
+            }
+            if (outcome.ok && stepOutput && OUTPUT_FOR_PLANNER.has(action.action)) lastExtractResult = stepOutput;
+            if (action.action === "screenshot") lastActionWasScreenshot = true;
           }
 
           steps.push({
@@ -643,7 +836,7 @@ export class BrowserAgent {
           });
 
           await this.sleep(this.waitAfterAction);
-          if (didNavigate) break;
+          if (didNavigate || replan) break;
         }
 
         if (didTerminate) {
@@ -660,8 +853,15 @@ export class BrowserAgent {
       // The page is in an unknown state, so a kept-alive browser is not kept.
       await browser.close();
       if (this.session === browser) this.session = null;
+      if (this.hooks?.onError) {
+        try {
+          await this.hooks.onError(ctx, error instanceof Error ? error : new Error(String(error)));
+        } catch (e: any) {
+          this.logger.warn("onError hook failed", { error: e?.message });
+        }
+      }
 
-      return {
+      const failed: BrowserRunOutput = {
         result: `Error: ${error.message}`,
         success: false,
         steps,
@@ -670,7 +870,11 @@ export class BrowserAgent {
         durationMs: Date.now() - startTime,
         extractedContent: run.extractedContent,
         checkpoint: run.checkpoint,
+        checkpoints: run.checkpoints,
       };
+      if (run.initialActions) failed.initialActions = run.initialActions;
+      this.errored.add(failed);
+      return failed;
     } finally {
       if (this.keepAlive) this.running = false;
       // An inherited run may still have parallel approvals owned by its caller.
@@ -928,8 +1132,18 @@ export class BrowserAgent {
     messages: ChatMessage[],
     apiKey?: string,
     signal?: AbortSignal,
+    structured = false,
   ): Promise<{ response: any | null; modelUsed: ModelProvider }> {
-    const reqOpts = { temperature: 0.1, maxTokens: 1024, apiKey, signal, responseFormat: "json" as const };
+    const reqOpts = {
+      temperature: this.temperature ?? 0.1,
+      // A structured answer is far longer than an action, and a cut-off one cannot be parsed.
+      maxTokens: this.maxTokens ?? (structured ? 4096 : 1024),
+      apiKey,
+      signal,
+      responseFormat: "json" as const,
+      ...(this.reasoning && { reasoning: this.reasoning }),
+      ...(this.providerOptions && { providerOptions: this.providerOptions }),
+    };
     try {
       signal?.throwIfAborted();
       const r = await meteredGenerate(this.model, messages, reqOpts);
@@ -1315,7 +1529,7 @@ export class BrowserAgent {
     startTime: number,
     opts: BrowserRunOpts | undefined,
     run: RunState,
-    outcome: { result: string; success: boolean },
+    outcome: RunOutcome,
   ): Promise<BrowserRunOutput> {
     // A dialog nobody answered would freeze the screenshot below. Cancel is the safe answer.
     await browser.dismissDialogs();
@@ -1365,14 +1579,17 @@ export class BrowserAgent {
       durationMs: Date.now() - startTime,
       videoPath,
       extractedContent: run.extractedContent,
+      checkpoints: run.checkpoints,
     };
     if (downloads.length > 0) output.downloads = downloads;
     if (run.checkpoint !== undefined) output.checkpoint = run.checkpoint;
+    if (outcome.structured !== undefined) output.structured = outcome.structured;
+    if (outcome.structuredError) output.structuredError = outcome.structuredError;
+    if (run.initialActions) output.initialActions = run.initialActions;
     if (judgement) output.judgement = judgement;
 
     if (this.memoryManager) {
-      const sessionId = opts?.context?.sessionId ?? opts?.sessionId ?? `browser_${startTime}`;
-      const userId = opts?.context?.userId ?? opts?.userId;
+      const { sessionId, userId } = run.ctx;
       const actionSummary = steps
         .map((s) => summarizeAction(s.action as unknown as Record<string, unknown>))
         .join("; ");
@@ -1448,6 +1665,307 @@ export class BrowserAgent {
     }
   }
 
+  // ── Action pipeline ──────────────────────────────────────────────────
+
+  /**
+   * Take one action through the block rules, `hooks.beforeAction`, the
+   * page, `hooks.afterAction` and the domain guard. Never throws for a
+   * failed action or hook: the outcome says what happened.
+   */
+  private async performAction(
+    env: ActionEnv,
+    planned: BrowserAction,
+    source: "model" | "initialAction",
+  ): Promise<Performed> {
+    const { browser, run, ctx } = env;
+    const notes: string[] = [];
+    run.step = env.steps.length;
+
+    let action = planned;
+    try {
+      const gate = await this.gateAction(env, planned, source);
+      if ("refuse" in gate) return { action, outcome: { ok: false, output: gate.refuse }, refused: true, notes };
+      if (gate.action !== planned) {
+        action = gate.action;
+        const summary = this.mask(summarizeAction(action as unknown as Record<string, unknown>));
+        notes.push(`a hook replaced this action with: ${summary}`);
+      }
+    } catch (e: any) {
+      if (ctx.signal?.aborted) throw e;
+      return {
+        action,
+        outcome: { ok: false, error: `beforeAction hook failed: ${e?.message ?? "unknown"}` },
+        failed: true,
+        notes,
+      };
+    }
+    // The loop ends the run; among `initialActions` these two do nothing.
+    if (action.action === "done" || action.action === "fail") {
+      return { action, outcome: { ok: true }, terminal: true, notes };
+    }
+
+    let outcome: BrowserActionOutcome;
+    let failed = false;
+    try {
+      // With a dialog already open the action either answers it or is refused: nothing to race.
+      const frozen = action.action === "dialog" || browser.pendingDialog() !== null;
+      const work = this.executeAction(browser, action, env.actionHistory, run, ctx, env.executor);
+      const ran = frozen ? { value: await work } : await this.untilDialog(browser, run, work);
+      if (!ran) return { action, outcome: this.dialogOutcome(browser), dialogOpened: true, notes };
+      outcome = { ok: ran.value.ok ?? true, output: ran.value.output, didNavigate: ran.value.didNavigate };
+      // A refusal from the action itself is not in the action summary, so say it.
+      if (!outcome.ok && outcome.output) notes.push(outcome.output);
+
+      const tabNote = await this.followOpenedTab(browser, action);
+      if (tabNote) {
+        outcome.output = outcome.output ? `${outcome.output}\n${tabNote}` : tabNote;
+        outcome.didNavigate = true;
+        notes.push(tabNote);
+      }
+    } catch (e: any) {
+      failed = true;
+      outcome = { ok: false, error: e?.message ?? "unknown" };
+    }
+
+    const hook = this.hooks?.afterAction;
+    if (hook && !browser.pendingDialog()) {
+      try {
+        const call = Promise.resolve(hook(this.actionContext(env, source), action, { ...outcome }));
+        const hooked = await this.untilDialog(browser, run, call);
+        if (!hooked) return { action, outcome: this.dialogOutcome(browser), dialogOpened: true, notes };
+        const changed = hooked.value;
+        if (changed) {
+          // The planner reads action outputs only for a few actions, so a hook's words go in as a note.
+          if (changed.output !== undefined && changed.output !== outcome.output) notes.push(changed.output);
+          failed = !changed.ok && (failed || outcome.ok);
+          outcome = changed.ok || changed.error !== undefined ? changed : { ...changed, error: changed.output };
+        }
+      } catch (e: any) {
+        if (ctx.signal?.aborted) throw e;
+        failed = true;
+        outcome = { ok: false, error: `afterAction hook failed: ${e?.message ?? "unknown"}` };
+      }
+    }
+    if (failed) return { action, outcome, failed, notes };
+
+    const blocked = await this.enforceUrlGuard(browser);
+    if (blocked) {
+      notes.push(blocked);
+      return { action, outcome: { ok: false, output: blocked, didNavigate: true }, guardBlocked: true, notes };
+    }
+    return { action, outcome, notes };
+  }
+
+  /** `blockActions`, `allowFail`, then `hooks.beforeAction`. A replacement is checked against the rules again. */
+  private async gateAction(
+    env: ActionEnv,
+    action: BrowserAction,
+    source: "model" | "initialAction",
+  ): Promise<{ action: BrowserAction } | { refuse: string }> {
+    const blocked = this.blockReason(action);
+    if (blocked) return { refuse: blocked };
+    const hook = this.hooks?.beforeAction;
+    if (!hook) return { action };
+
+    const call = Promise.resolve(hook(this.actionContext(env, source), action));
+    // With a dialog already open the hook is told so (`ctx.dialog`); there is nothing to race.
+    const decided = env.browser.pendingDialog()
+      ? { value: await call }
+      : await this.untilDialog(env.browser, env.run, call);
+    if (!decided) {
+      return { refuse: "A dialog opened while the beforeAction hook ran. Answer it with the dialog action first." };
+    }
+    const decision = decided.value;
+    if (!decision) return { action };
+    if ("refuse" in decision) return { refuse: String(decision.refuse) };
+    if ("replace" in decision && decision.replace) {
+      const again = this.blockReason(decision.replace);
+      return again ? { refuse: again } : { action: decision.replace };
+    }
+    return { action };
+  }
+
+  /** The message of the first `blockActions` rule this action matches, or of `allowFail: false`. */
+  private blockReason(action: BrowserAction): string | undefined {
+    if (action.action === "fail" && !this.allowFail) {
+      return "fail is turned off for this agent. Keep working on the task, or return done with what you have.";
+    }
+    for (const rule of this.blockActions) {
+      if (rule.action !== action.action) continue;
+      if (!rule.match) return rule.message;
+      if (typeof rule.match === "function") {
+        if (rule.match(action)) return rule.message;
+        continue;
+      }
+      // A /g or /y pattern remembers where it stopped.
+      rule.match.lastIndex = 0;
+      if (rule.match.test(summarizeAction(action as unknown as Record<string, unknown>))) return rule.message;
+    }
+    return undefined;
+  }
+
+  private actionContext(env: ActionEnv, source: "model" | "initialAction"): BrowserActionContext {
+    return {
+      run: env.ctx,
+      step: env.steps.length,
+      source,
+      page: env.browser.activePage,
+      browser: this.controls(env.browser),
+      history: env.actionHistory,
+      dialog: env.browser.pendingDialog() ?? undefined,
+      signal: env.ctx.signal,
+    };
+  }
+
+  /** The page controls a hook or `setup` may use. The credential vault is not among them. */
+  private controls(browser: BrowserProvider): BrowserControls {
+    return {
+      url: () => browser.currentUrl(),
+      sendKeys: (keys) => browser.sendKeys(keys),
+      pressKey: (key) => browser.pressKey(key),
+      evaluate: (code, frameUrl) => browser.evaluate(code, frameUrl),
+      listTabs: () => browser.listTabs(),
+      switchTab: (tabId) => browser.switchTab(tabId),
+      closeTab: (tabId) => browser.closeTab(tabId),
+    };
+  }
+
+  private dialogOutcome(browser: BrowserProvider): BrowserActionOutcome {
+    const opened = browser.pendingDialog();
+    return {
+      ok: true,
+      didNavigate: true,
+      output: `A ${opened?.type ?? "JavaScript"} dialog opened: "${opened?.message ?? ""}". The page is frozen until it is answered.`,
+    };
+  }
+
+  /**
+   * With `followNewTabs`, make a tab the site just opened the active one
+   * and return the line that tells the planner. A tab on a host the run
+   * may not visit is closed. Pass the action to wait briefly for a tab it
+   * may still be opening.
+   */
+  private async followOpenedTab(browser: BrowserProvider, action?: BrowserAction): Promise<string | undefined> {
+    if (!this.followNewTabs || browser.pendingDialog()) return undefined;
+    let opened = browser.takeOpenedTabs();
+    if (action && CAN_OPEN_TAB.has(action.action)) {
+      for (let waited = 0; opened.length === 0 && waited < 500; waited += 50) {
+        await this.sleep(50);
+        opened = browser.takeOpenedTabs();
+      }
+    }
+    const tabId = opened.at(-1);
+    if (!tabId) return undefined;
+    const how = action ? "This action opened" : "The site opened";
+    try {
+      const previous = browser.currentTabId;
+      await browser.waitForTab(tabId);
+      const url = browser.listTabs().find((tab) => tab.id === tabId)?.url ?? "";
+      const reason = this.pageBlockReason(url);
+      if (reason) {
+        await browser.closeTab(tabId);
+        return `${how} a new tab, which was closed. Blocked: ${reason}.`;
+      }
+      await browser.switchTab(tabId);
+      this.logger.info("Followed a new tab", { tabId, url, previous });
+      return `${how} ${tabId} at ${url}. It is now the active tab; the previous tab is ${previous}.`;
+    } catch (e: any) {
+      // The tab closed again before it could be followed.
+      this.logger.debug("Could not follow a new tab", { tabId, error: e?.message });
+      return undefined;
+    }
+  }
+
+  /** Run the caller's `setup`. Returns why it failed, or undefined when it finished. */
+  private async runSetup(env: ActionEnv): Promise<string | undefined> {
+    const { browser, run, ctx } = env;
+    if (!this.setup) return undefined;
+    try {
+      const work = Promise.resolve(
+        this.setup({
+          page: browser.activePage,
+          context: browser.browserContext,
+          browser: this.controls(browser),
+          typeCredential: async (locator, placeholder) => {
+            const key = placeholder.replace(/^\{\{\s*|\s*\}\}$/g, "");
+            const value = this.credentials?.get(key);
+            if (value === undefined) throw new Error(`No credential named "${key}" in the vault`);
+            await locator.fill(value);
+          },
+          signal: ctx.signal,
+        }),
+      );
+      const done = await this.untilDialog(browser, run, work);
+      if (ctx.signal?.aborted) throw new Error("Browser run cancelled");
+      if (!done) {
+        const dialog = browser.pendingDialog();
+        return `a ${dialog?.type ?? "JavaScript"} dialog opened ("${this.mask(dialog?.message ?? "")}") and froze the page. Set dialogPolicy to "accept" or "dismiss" for pages that open dialogs during setup.`;
+      }
+      const note = done.value?.note;
+      if (note) env.actionHistory.push(`(setup: ${this.mask(note)})`);
+      const strayed = await this.enforceUrlGuard(browser);
+      if (strayed) env.actionHistory.push(`(${strayed})`);
+      this.logger.info("setup finished", { url: browser.currentUrl() });
+      return undefined;
+    } catch (e: any) {
+      if (ctx.signal?.aborted) throw e;
+      return this.mask(e?.message ?? String(e));
+    }
+  }
+
+  // ── Structured output ────────────────────────────────────────────────
+
+  /**
+   * Check a `done` result against the schema. The result may be the JSON
+   * text of the value, or that text encoded as a string once more.
+   */
+  private checkStructured(
+    schema: AgentiumSchema,
+    result: string,
+  ): { ok: true; value: unknown } | { ok: false; error: BrowserStructuredError } {
+    let value: unknown = result;
+    for (let depth = 0; depth < 2 && typeof value === "string"; depth++) {
+      try {
+        value = JSON.parse(value.replace(/^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$/, "$1"));
+      } catch {
+        break;
+      }
+    }
+    let parsed = safeParseSchema(schema, value);
+    // A schema that wants text gets the result as it was written.
+    if (!parsed.success && value !== result) {
+      const asText = safeParseSchema(schema, result);
+      if (asText.success) parsed = asText;
+    }
+    if (parsed.success) {
+      return { ok: true, value: this.credentials ? maskDeep(parsed.data, (text) => this.mask(text)) : parsed.data };
+    }
+    const issues = parsed.error.issues.map((issue) => ({
+      path: issue.path.map((key) => (typeof key === "symbol" ? String(key) : key)),
+      message: this.mask(issue.message),
+    }));
+    return {
+      ok: false,
+      error: {
+        message: `done refused: the result does not match the required schema. ${describeIssues(issues)}.`,
+        issues,
+      },
+    };
+  }
+
+  /**
+   * The one-line summary of a `done` action when the answer should not be
+   * logged in full, or undefined to use the usual `Done: <result>`.
+   */
+  private doneSummary(action: BrowserAction, structured: boolean): string | undefined {
+    if (action?.action !== "done") return undefined;
+    const limit = this.logDoneResult ?? !structured;
+    if (limit === true) return undefined;
+    if (limit === false) return structured ? "Done (structured answer)" : "Done";
+    const text = String(action.result);
+    return text.length > limit ? `Done: ${text.slice(0, Math.max(0, limit))}…` : undefined;
+  }
+
   /**
    * Execute a single action. Returns `{ output?, didNavigate? }` for the
    * caller's state tracking. May throw — the loop handles failure-budget
@@ -1460,7 +1978,7 @@ export class BrowserAgent {
     run: RunState,
     ctx: RunContext,
     executor: ToolExecutor,
-  ): Promise<{ output?: string; didNavigate?: boolean }> {
+  ): Promise<{ output?: string; didNavigate?: boolean; ok?: boolean }> {
     if (ctx.signal?.aborted) throw new Error("Browser run cancelled");
     const open = browser.pendingDialog();
     if (open && !WORKS_DURING_DIALOG.has(action.action)) {
@@ -1663,11 +2181,26 @@ export class BrowserAgent {
           basename(action.name)
             .replace(/\.json$/i, "")
             .replace(/[^A-Za-z0-9._-]+/g, "_") || "checkpoint";
-        const value = this.credentials ? maskDeep(action.value, (text) => this.mask(text)) : action.value;
+        let checked: unknown = action.value;
+        if (this.checkpointSchema) {
+          const parsed = safeParseSchema(this.checkpointSchema, action.value);
+          if (!parsed.success) {
+            // Refused, not thrown: a wrong shape is the planner's to correct and does not use up `maxFailures`.
+            return {
+              ok: false,
+              output: `checkpoint refused: the value does not match the required schema. ${describeIssues(parsed.error.issues)}. Nothing was saved.`,
+            };
+          }
+          checked = parsed.data;
+        }
+        const value = this.credentials ? maskDeep(checked, (text) => this.mask(text)) : checked;
         const path = join(this.workspaceDir, `${stem}.json`);
         await mkdir(this.workspaceDir, { recursive: true });
         await writeFile(path, JSON.stringify(value ?? null, null, 2), "utf8");
         run.checkpoint = value;
+        const name = this.mask(String(action.name));
+        run.checkpoints.push({ name, value, step: run.step, at: new Date() });
+        this.eventBus.emit("browser.checkpoint", { name, value, step: run.step });
         return { output: `Saved checkpoint to ${path}` };
       }
 
@@ -1788,6 +2321,25 @@ export class BrowserAgent {
     if (skip.has(keyword.toLowerCase())) return undefined;
     return keyword;
   }
+}
+
+/** Send every line to the caller's logger, marked with the agent it came from. */
+function prefixedLogger(logger: BrowserLogger, tag: string): BrowserLogger {
+  return {
+    debug: (message, data) => logger.debug(tag + message, data),
+    info: (message, data) => logger.info(tag + message, data),
+    warn: (message, data) => logger.warn(tag + message, data),
+    error: (message, data) => logger.error(tag + message, data),
+  };
+}
+
+/** The first ten schema issues as `path: message; path: message`. */
+function describeIssues(issues: readonly { path: readonly PropertyKey[]; message: string }[]): string {
+  const lines = issues
+    .slice(0, 10)
+    .map((issue) => `${issue.path.map(String).join(".") || "(value)"}: ${issue.message}`);
+  if (issues.length > 10) lines.push(`and ${issues.length - 10} more`);
+  return lines.join("; ");
 }
 
 /** Apply `mask` to every string inside a JSON value. */

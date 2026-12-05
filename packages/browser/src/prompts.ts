@@ -19,6 +19,12 @@ export function buildSystemPrompt(
     useVision?: boolean | "auto";
     useDOM?: boolean;
     useThinking?: boolean;
+    /** JSON Schema the `done` result must match. */
+    structuredOutput?: Record<string, unknown>;
+    /** JSON Schema every `checkpoint` value must match. */
+    checkpointSchema?: Record<string, unknown>;
+    /** `false` tells the planner the `fail` action is turned off. Default: true. */
+    allowFail?: boolean;
   },
 ): string {
   const maxActions = options?.maxActionsPerStep ?? 3;
@@ -34,6 +40,7 @@ export function buildSystemPrompt(
     // holds.
     const lines = [options.overrideSystemMessage];
     appendCredentials(lines, credentialKeys);
+    appendSchemas(lines, options);
     lines.push("", "## Response Format", responseFormatLines(maxActions, useThinking).join("\n"));
     return lines.join("\n");
   }
@@ -196,6 +203,7 @@ export function buildSystemPrompt(
   );
 
   appendCredentials(lines, credentialKeys);
+  appendSchemas(lines, options);
 
   if (extraInstructions) {
     lines.push(``, `## Additional Instructions`, extraInstructions);
@@ -220,6 +228,45 @@ function appendCredentials(lines: string[], credentialKeys?: string[]): void {
     `NEVER guess, invent, or ask the user for the actual credential values.`,
     `NEVER include real credential values in "done" or "fail" results.`,
   );
+}
+
+/** Sections that exist only when the caller set a schema or turned `fail` off. */
+function appendSchemas(
+  lines: string[],
+  options?: {
+    structuredOutput?: Record<string, unknown>;
+    checkpointSchema?: Record<string, unknown>;
+    allowFail?: boolean;
+  },
+): void {
+  if (options?.structuredOutput) {
+    lines.push(
+      ``,
+      `## Final answer format`,
+      `The "result" of the \`done\` action MUST be a JSON value that matches this JSON Schema. Put the value itself in "result" (for example an object), not prose and not a description of it:`,
+      "```json",
+      JSON.stringify(options.structuredOutput),
+      "```",
+      `A result that does not match is refused and you are told which fields are wrong. Correct those fields and return \`done\` again.`,
+    );
+  }
+  if (options?.checkpointSchema) {
+    lines.push(
+      ``,
+      `## Checkpoint format`,
+      `The "value" of every \`checkpoint\` action MUST match this JSON Schema. A value that does not match is refused and nothing is saved:`,
+      "```json",
+      JSON.stringify(options.checkpointSchema),
+      "```",
+    );
+  }
+  if (options?.allowFail === false) {
+    lines.push(
+      ``,
+      `## No fail action`,
+      `The \`fail\` action is turned off for this task and is refused. Keep working; when you cannot go further, return \`done\` with what you have.`,
+    );
+  }
 }
 
 function responseFormatLines(maxActions: number, useThinking: boolean): string[] {

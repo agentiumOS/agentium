@@ -1,4 +1,16 @@
-import type { CostTracker, EventBus, LogLevel, ModelProvider, ToolDef, UnifiedMemoryConfig } from "@agentium/core";
+import type {
+  AgentiumSchema,
+  CostTracker,
+  EventBus,
+  LogLevel,
+  ModelProvider,
+  ProviderOptions,
+  ReasoningConfig,
+  RunContext,
+  RunCostSnapshot,
+  ToolDef,
+  UnifiedMemoryConfig,
+} from "@agentium/core";
 import type { CredentialVault } from "./credential-vault.js";
 
 // ── Browser Actions ──────────────────────────────────────────────────────
@@ -222,7 +234,124 @@ export type SearchEngine = "duckduckgo" | "google" | "bing";
 
 export type BrowserPlanner = "vision" | "jev";
 
-export interface BrowserAgentConfig {
+/** What a hook may return: a value, nothing, or a promise of either. */
+// biome-ignore lint/suspicious/noConfusingVoidType: callbacks may not return a value
+export type BrowserHookReturn<T> = T | void | Promise<T | void>;
+
+/** What a `beforeAction` hook decides. Return nothing to run the action as it is. */
+export type BrowserActionDecision =
+  | undefined
+  /** Skip the action. The planner reads this text as the result of the step. */
+  | { refuse: string }
+  /** Run this action in place of the planner's. Domain and `blockActions` checks still apply. */
+  | { replace: BrowserAction };
+
+/** How one action ended. */
+export interface BrowserActionOutcome {
+  ok: boolean;
+  /** Text the planner reads on its next step. */
+  output?: string;
+  /** True when the page changed, so the agent reads it again before the next action. */
+  didNavigate?: boolean;
+  error?: string;
+}
+
+/** Page controls handed to hooks and `setup`. They cannot read the credential vault. */
+export interface BrowserControls {
+  url(): string;
+  /** Press a key chord or a sequence such as `"ArrowDown ArrowDown Enter"`. */
+  sendKeys(keys: string): Promise<void>;
+  pressKey(key: string): Promise<void>;
+  /**
+   * Run JavaScript in the page and return the result as text. The code is a
+   * function body, so end it with `return`. Not limited by `allowEvaluate`.
+   */
+  evaluate(code: string, frameUrl?: string): Promise<string>;
+  listTabs(): { id: string; url: string; active: boolean }[];
+  switchTab(tabId: string): Promise<void>;
+  closeTab(tabId: string): Promise<void>;
+}
+
+export interface BrowserActionContext {
+  /** Identity, cancellation and policy of this run, as core `Agent` hooks receive it. */
+  run: RunContext;
+  /** Index the action has, or would have, in `BrowserRunOutput.steps`. */
+  step: number;
+  source: "model" | "initialAction";
+  /** The active tab, as a Playwright `Page`. */
+  page: import("playwright").Page;
+  browser: BrowserControls;
+  /** One-line summaries of what the run has done so far. */
+  history: readonly string[];
+  /** The JavaScript dialog that is open, if any. The page is frozen until the `dialog` action answers it. */
+  dialog?: BrowserDialog;
+  signal?: AbortSignal;
+}
+
+/**
+ * Lifecycle hooks, in the style of core `AgentHooks`. Hooks are your own
+ * trusted code: they see the page as it is. Actions arrive with credential
+ * placeholders such as `{{password}}` unresolved.
+ */
+export interface BrowserAgentHooks {
+  beforeRun?: (ctx: RunContext) => Promise<void>;
+  afterRun?: (ctx: RunContext, output: BrowserRunOutput) => Promise<void>;
+  onError?: (ctx: RunContext, error: Error) => Promise<void>;
+  /** Runs before every action, including `initialActions`, `done` and `fail`. */
+  beforeAction?: (ctx: BrowserActionContext, action: BrowserAction) => BrowserHookReturn<BrowserActionDecision>;
+  /**
+   * Runs after every action that ran, whether it worked or not. Return an
+   * outcome to change what the planner reads; `ok: false` counts towards
+   * `maxFailures`. Not called for `done` and `fail` (use `afterRun`), for a
+   * refused action, or while a dialog has the page frozen.
+   */
+  afterAction?: (
+    ctx: BrowserActionContext,
+    action: BrowserAction,
+    outcome: BrowserActionOutcome,
+  ) => BrowserHookReturn<BrowserActionOutcome>;
+}
+
+/** One rule in `blockActions`. */
+export interface BrowserActionBlock {
+  action: BrowserAction["action"];
+  /** Tested against the action's one-line summary, or called with the action. Omit to block every such action. */
+  match?: RegExp | ((action: BrowserAction) => boolean);
+  /** What the planner is told. */
+  message: string;
+}
+
+export interface BrowserSetupContext {
+  page: import("playwright").Page;
+  context: import("playwright").BrowserContext;
+  browser: BrowserControls;
+  /** Types the vault value for a `{{placeholder}}` into a locator. The value is never logged or returned. */
+  typeCredential(locator: import("playwright").Locator, placeholder: string): Promise<void>;
+  signal?: AbortSignal;
+}
+
+/** Receives the agent's log lines in place of the built-in logger. */
+export interface BrowserLogger {
+  debug(message: string, data?: Record<string, unknown>): void;
+  info(message: string, data?: Record<string, unknown>): void;
+  warn(message: string, data?: Record<string, unknown>): void;
+  error(message: string, data?: Record<string, unknown>): void;
+}
+
+export interface BrowserCheckpoint {
+  name: string;
+  value: unknown;
+  /** Index of the step that saved it. */
+  step: number;
+  at: Date;
+}
+
+export interface BrowserStructuredError {
+  message: string;
+  issues: { path: (string | number)[]; message: string }[];
+}
+
+export interface BrowserAgentConfig<TSchema extends AgentiumSchema = AgentiumSchema> {
   name: string;
   /**
    * Vision-capable model (GPT-4o, Gemini, etc.).
@@ -492,6 +621,55 @@ export interface BrowserAgentConfig {
   costTracker?: CostTracker;
   logLevel?: LogLevel;
   eventBus?: EventBus;
+
+  // ── Options shared with core `Agent` ───────────────────────────────
+  /**
+   * The `done` answer must match this schema. The parsed value is returned
+   * as `structured`. An answer that does not match is refused and the
+   * planner is told why, so it can correct it. Needs the `"vision"` planner.
+   */
+  structuredOutput?: TSchema;
+  /** Extra `done` attempts after one fails validation. Default: 2. */
+  structuredOutputRetries?: number;
+  /** Planner sampling temperature. Default: 0.1. */
+  temperature?: number;
+  /** Maximum output tokens per planner call. Default: 1024, or 4096 with `structuredOutput`. */
+  maxTokens?: number;
+  /** Reasoning settings for planner calls. Default: the model's own. */
+  reasoning?: ReasoningConfig;
+  /** Provider request options for planner calls, such as `serviceTier`. Default: none. */
+  providerOptions?: ProviderOptions;
+  /** Lifecycle hooks. `beforeAction` and `afterAction` can refuse, replace or post-process the agent's own actions. */
+  hooks?: BrowserAgentHooks;
+
+  // ── Action control ─────────────────────────────────────────────────
+  /** Actions to refuse without writing a hook. Checked before `hooks.beforeAction`. Default: none. */
+  blockActions?: BrowserActionBlock[];
+  /** `false` refuses the `fail` action so the agent keeps working. Default: true. */
+  allowFail?: boolean;
+  /** Every `checkpoint` value must match this schema. A value that does not is refused and not saved. */
+  checkpointSchema?: AgentiumSchema;
+  /** Switch to a tab the agent's action opened, and tell the planner. Default: false. */
+  followNewTabs?: boolean;
+  /**
+   * Your own Playwright code, run once after `startUrl` loads and before
+   * `initialActions`. Return `{ note }` to tell the planner what you did.
+   * If it throws, the run ends with `setup failed: <message>`.
+   */
+  setup?: (ctx: BrowserSetupContext) => BrowserHookReturn<{ note?: string }>;
+  /** Run `setup` again when a `keepAlive` browser is reused. Default: false. */
+  setupOnReuse?: boolean;
+  /** `"stop"` ends the run when an initial action fails. Default: `"continue"`. */
+  initialActionsPolicy?: "continue" | "stop";
+
+  // ── Logging ────────────────────────────────────────────────────────
+  /**
+   * `false` logs `Done` without the answer; a number logs at most that many
+   * characters. Default: the whole answer, or a short note with `structuredOutput`.
+   */
+  logDoneResult?: boolean | number;
+  /** Receives every log line, prefixed `[BrowserAgent:<name>]`. `logLevel` is ignored when this is set. */
+  logger?: BrowserLogger;
 }
 
 // ── Run options ──────────────────────────────────────────────────────────
@@ -514,13 +692,19 @@ export interface BrowserRunOpts {
   saveStorageState?: string;
   /** Per-run override of `maxSteps`. */
   maxSteps?: number;
+  /** Per-run override of the config `structuredOutput`. */
+  structuredOutput?: AgentiumSchema;
 }
 
 // ── Output ───────────────────────────────────────────────────────────────
 
-export interface BrowserRunOutput {
-  /** Final text result produced by the agent */
+export interface BrowserRunOutput<TStructured = unknown> {
+  /** Final text result produced by the agent. With `structuredOutput`, the JSON text of `structured`. */
   result: string;
+  /** The validated answer. Present only when the run succeeded and `structuredOutput` was set. */
+  structured?: TStructured;
+  /** Why the last `done` answer was refused, when the retries ran out. */
+  structuredError?: BrowserStructuredError;
   /** Whether the task completed successfully (vs maxSteps exhausted or fail) */
   success: boolean;
   /** Full action history with screenshots */
@@ -539,6 +723,12 @@ export interface BrowserRunOutput {
   downloads?: BrowserDownload[];
   /** Value of the last `checkpoint` action. Present even when the run failed or ran out of steps. */
   checkpoint?: unknown;
+  /** Every saved checkpoint, oldest first, whatever the run's outcome. Empty when none were saved. */
+  checkpoints: BrowserCheckpoint[];
+  /** How each of the `initialActions` ended. Present when any were configured. */
+  initialActions?: Array<{ action: BrowserAction; ok: boolean; output?: string; error?: string }>;
+  /** Cost of the run, when a `costTracker` is set or the caller has accounting on. Same shape as core `RunOutput.costs`. */
+  costs?: RunCostSnapshot;
   /** Verdict from `judge: true`. */
   judgement?: BrowserJudgement;
 }

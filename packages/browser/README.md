@@ -174,8 +174,146 @@ await agent.close();
 ```
 
 - `keepAlive: true` leaves the browser open after `run()`. The next `run()` continues on the same page; the config `startUrl` and `initialActions` apply to the first run only. Runs on one agent must not overlap: a second `run()` while the first is going returns a failed result. A run that throws or is cancelled closes the browser. Call `close()` when finished. A `recordVideo` file is complete only after `close()`.
-- `{ "action": "checkpoint", "name": "rows", "value": { ... } }` writes `<workspaceDir>/rows.json` and sets `result.checkpoint`. The last checkpoint is returned even when the run fails or runs out of steps.
+- `{ "action": "checkpoint", "name": "rows", "value": { ... } }` writes `<workspaceDir>/rows.json` and sets `result.checkpoint`. The last checkpoint is returned even when the run fails or runs out of steps. `result.checkpoints` lists all of them.
 - `browserChannel: "chrome"` launches the installed Google Chrome. `userDataDir` keeps cookies and logins in that directory between launches. Chrome locks a profile that is already open, so use a dedicated directory, not the one your own Chrome is using. `userDataDir` cannot be combined with `storageState`. To drive a browser that is already running, use `cdpUrl`.
+
+## Typed answers, hooks, tabs, and your own setup code
+
+These options are new in 4.14. Each is off until you set it; an agent that sets none of them runs as it did in 4.13. Where core `Agent` has the same option, the name and shape are the same: `structuredOutput`, `hooks`, `temperature`, `maxTokens`, `reasoning`, `providerOptions`, and `structured` and `costs` on the result.
+
+### A typed answer
+
+```typescript
+import { BrowserAgent } from "@agentium/browser";
+import { openai } from "@agentium/core";
+import { z } from "zod";
+
+const Rates = z.object({
+  rates: z.array(z.object({ carrier: z.string(), usd: z.number(), transitDays: z.number() })).min(1),
+});
+
+const agent = new BrowserAgent({
+  name: "rates",
+  model: openai("gpt-6.1-sol"),
+  structuredOutput: Rates,
+});
+
+const result = await agent.run("Get the Shanghai to Rotterdam rates for a 40ft container");
+if (result.structured) console.log(result.structured.rates[0].usd); // typed from the schema
+else console.log(result.structuredError?.issues ?? result.result);
+```
+
+- The planner is shown the schema. Its `done` answer is checked against it. A valid answer is returned as `result.structured`, and `result.result` is the same value as JSON text.
+- An answer that does not match is refused. The planner is told which fields are wrong (`rates.0.usd: Expected number, received string`) and answers again. After `structuredOutputRetries` more tries (default `2`) the run ends with `success: false`, the issues in `result.structuredError`, and the last answer as text in `result.result`.
+- `structured` is unset when the run ends with `fail`, an error, or no steps left.
+- `maxTokens` defaults to `4096` with a schema and `1024` without one. Raise it for large answers: an answer cut off at the limit cannot be parsed.
+- Pass `structuredOutput` to `run()` to use a schema for one run. It needs the `"vision"` planner; the constructor throws with `planner: "jev"`.
+- `asTool()` returns the JSON text of the answer.
+
+### Hooks and block rules
+
+```typescript
+const agent = new BrowserAgent({
+  name: "rates",
+  model: openai("gpt-6.1-sol"),
+  blockActions: [
+    { action: "back", message: "Going back clears this form. Use the Edit button." },
+    { action: "navigate", match: /logout/, message: "Stay signed in." },
+  ],
+  allowFail: false,
+  hooks: {
+    beforeAction: async (ctx, action) => {
+      if (action.action === "click" && (await ctx.page.locator(".session-expired").count())) {
+        return { refuse: "The session expired. Sign in again before clicking anything." };
+      }
+    },
+    afterAction: async (ctx, action, outcome) => {
+      if (action.action !== "click") return;
+      const rows = await ctx.page.locator("table.rates tr").count();
+      return { ...outcome, output: `The rates table now has ${rows} rows.` };
+    },
+  },
+});
+```
+
+Every action, including each of the `initialActions`, `done` and `fail`, goes through these checks in order:
+
+1. `blockActions`: the first rule whose `action` and `match` fit refuses the action with its `message`. `match` is a pattern tested against the action's one-line summary, or a function given the action. Leave it out to block every action of that type.
+2. `allowFail: false` refuses `fail`, so the agent keeps working or returns `done` with what it has. Default: `true`.
+3. `hooks.beforeAction(ctx, action)` returns nothing to let the action run, `{ refuse: "why" }` to skip it, or `{ replace: otherAction }` to run another action in its place. A replacement is checked against `blockActions` again.
+4. The action runs.
+5. `hooks.afterAction(ctx, action, outcome)` returns nothing, or a new outcome `{ ok, output?, didNavigate?, error? }`. `output` is what the planner reads next. `ok: false` counts towards `maxFailures`.
+
+A refused action is recorded in `steps` with `ok: false` and the planner reads the message on its next step. A hook that throws counts as a failed action. `afterAction` is not called for `done`, `fail`, a refused action, or while a JavaScript dialog has the page frozen.
+
+`ctx` is `{ run, step, source, page, browser, history, dialog, signal }`. `run` is the same `RunContext` core `Agent` hooks receive. `source` is `"model"` or `"initialAction"`. `page` is the active tab as a Playwright `Page`. `browser` has `url()`, `sendKeys()`, `pressKey()`, `evaluate()`, `listTabs()`, `switchTab()` and `closeTab()`. Hooks are your own code and are trusted: they see the page as it is, including text the planner sees masked. Actions arrive with credential placeholders such as `{{password}}` not yet replaced.
+
+`hooks.beforeRun(ctx)`, `hooks.afterRun(ctx, output)` and `hooks.onError(ctx, error)` work as they do on core `Agent`. `afterRun` gets every result the run returns, including `success: false`. `onError` runs in its place when the run breaks with an error.
+
+### Tabs the site opens
+
+A tab opened by a link, a script or a popup now gets a tab ID and appears in the planner's **Open tabs** list, so `switch_tab` and `close_tab` work on it. When the active tab closes, the tab used before it becomes active.
+
+Set `followNewTabs: true` to switch to such a tab as soon as an action opens it. The planner is told: `This action opened tab-1 at https://…. It is now the active tab; the previous tab is tab-0.` A new tab on a host that `allowedDomains`, `prohibitedDomains` or `blockIpAddresses` rules out is closed. Default: `false`.
+
+### Your own Playwright code before the planner starts
+
+```typescript
+import { BrowserAgent, CredentialVault } from "@agentium/browser";
+
+const agent = new BrowserAgent({
+  name: "rates",
+  model: openai("gpt-6.1-sol"),
+  startUrl: "https://carrier.example/login",
+  credentials: new CredentialVault().fromEnv({ email: "CARRIER_EMAIL", password: "CARRIER_PASSWORD" }),
+  setup: async ({ page, typeCredential }) => {
+    await typeCredential(page.locator("#email"), "{{email}}");
+    await typeCredential(page.locator("#password"), "{{password}}");
+    await page.click("button[type=submit]");
+    await page.waitForURL("**/dashboard");
+    return { note: "Signed in. The dashboard is open." };
+  },
+});
+```
+
+- `setup` runs once per browser launch, after `startUrl` loads and before `initialActions`. It gets `{ page, context, browser, typeCredential, signal }`. No model call is made for it.
+- Return `{ note }` to tell the planner what you did. If `setup` throws, the run ends with `success: false` and `result: "setup failed: <message>"`, and the planner is never called.
+- `typeCredential(locator, "{{name}}")` fills the vault value into a field. The value is not logged or returned.
+- A reused `keepAlive` browser skips `setup`. Set `setupOnReuse: true` to run it on every run.
+- With `dialogPolicy: "ask"` (the default), a JavaScript dialog that opens during `setup` ends the run. Use `"accept"` or `"dismiss"` for pages that open dialogs while you sign in.
+- `result.initialActions` lists how each of the `initialActions` ended: `{ action, ok, output?, error? }`. `initialActionsPolicy: "stop"` ends the run at the first one that fails. Default: `"continue"`, which logs the failure and carries on.
+
+### Every checkpoint, and a schema for them
+
+`result.checkpoints` lists every saved checkpoint, oldest first, as `{ name, value, step, at }`. It is always an array and is filled even when the run fails. `result.checkpoint` is still the last value. Each save emits a `browser.checkpoint` event with `{ name, value, step }`.
+
+Set `checkpointSchema` to check every checkpoint value. A value that does not match is refused, nothing is saved, and the planner is told which fields are wrong. A refusal does not count towards `maxFailures`.
+
+### Model options, costs and logs
+
+| Option | What it does | Default |
+| --- | --- | --- |
+| `temperature` | Sampling temperature for planner calls. | `0.1` |
+| `maxTokens` | Most output tokens per planner call. | `1024`, or `4096` with `structuredOutput` |
+| `reasoning` | Reasoning settings for planner calls. | The model's own |
+| `providerOptions` | Provider request options for planner calls, such as `{ serviceTier: "priority" }`. | None |
+| `logger` | An object with `debug`, `info`, `warn` and `error`. It receives every log line, prefixed `[BrowserAgent:<name>]`. `logLevel` is ignored when it is set. | The built-in console logger at `logLevel` |
+| `logDoneResult` | `false` logs `Done` without the answer. A number logs at most that many characters. | The whole answer; with `structuredOutput`, the line `Done (structured answer)` |
+
+To set options for every call a model makes, including `extract` and `judge` calls, wrap the model with `withDefaults` from `@agentium/core`:
+
+```typescript
+import { openai, withDefaults } from "@agentium/core";
+
+const model = withDefaults(openai("gpt-6.1-sol"), {
+  maxTokens: 8192,
+  providerOptions: { serviceTier: "priority" },
+});
+```
+
+An option the call sets itself wins over the default.
+
+`result.costs` is the cost of the run, in the same shape as core `RunOutput.costs`. It is present when you pass a `costTracker` or run the agent as a tool of an Agent that has one. The agent logs one warning when calls in a run could not be priced.
 
 ## Search API and judge
 

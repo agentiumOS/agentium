@@ -113,9 +113,13 @@ jobs:
       - name: Build packages
         run: npm run build
 
+      - name: Install Chromium for the browser tests
+        run: npx playwright install --with-deps chromium
+
       - name: Verify types, lint, release metadata and tests concurrently
         run: node scripts/ci-checks.mjs
         env:
+          AGENTIUM_BROWSER_TESTS: "1"
           AGENTIUM_REDIS_TEST: "1"
           AGENTIUM_DURABLE_MONGO_TEST: "1"
           AGENTIUM_COST_POSTGRES_TEST_URL: "postgresql://agentium_test:agentium_test@127.0.0.1:55473/agentium_test"
