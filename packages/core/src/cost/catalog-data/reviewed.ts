@@ -39,7 +39,9 @@ function openAI(
   modelId: string,
   rates: TokenRates,
   tiers = openAITiers,
-  options: { api?: string; regions?: string[] } & Partial<Pick<PriceRule, "verifiedAt" | "effectiveFrom">> = {},
+  options: { api?: string; regions?: string[] } & Partial<
+    Pick<PriceRule, "verifiedAt" | "effectiveFrom" | "sourceUrl">
+  > = {},
 ) {
   for (const tier of tiers)
     for (const long of [false, true])
@@ -63,9 +65,10 @@ function openAI(
             modality: "*",
           },
           [adjusted(0), adjusted(1), adjusted(2), adjusted(3)],
-          tier.names.includes("ultrafast") && modelId !== "gpt-6.1-sol"
-            ? "https://developers.openai.com/api/docs/pricing?latest-pricing=ultrafast"
-            : `https://developers.openai.com/api/docs/models/${modelId}`,
+          options.sourceUrl ??
+            (tier.names.includes("ultrafast") && modelId !== "gpt-6.1-sol"
+              ? "https://developers.openai.com/api/docs/pricing?latest-pricing=ultrafast"
+              : `https://developers.openai.com/api/docs/models/${modelId}`),
           {
             contextBand: { field: "inputTokens", ...(long ? { above: 272000 } : { upTo: 272000 }) },
             ...(options.verifiedAt ? { verifiedAt: options.verifiedAt } : {}),
@@ -77,6 +80,13 @@ function openAI(
 openAI("gpt-6.1-sol", ["2", "0.1", "2.5", "10"]);
 openAI("gpt-6-astra", ["10", "1", "12.5", "50"], [...openAITiers, { names: ["ultrafast"], multiplier: "6" }]);
 openAI("gpt-6-luna", ["0.1", "0.01", "0.125", "0.5"]);
+// Read from the pricing page on 2026-12-05: Standard, Fast (priority) and Flex/Batch tables, short and long context.
+openAI("gpt-6.1-terra", ["1", "0.05", "1.25", "5"], openAITiers, {
+  // The regional uplift was not read for this model, so regional usage stays unpriced.
+  regions: ["global"],
+  sourceUrl: "https://developers.openai.com/api/docs/pricing",
+  verifiedAt: "2026-12-05T00:00:00.000Z",
+});
 openAI("gpt-6.1-sol", ["2", "0.1", "2.5", "10"], [{ names: ["ultrafast"], multiplier: "6" }], {
   api: "responses",
   regions: ["global", "us", "eu"],
@@ -298,7 +308,7 @@ addTokenRules(
 /** Reviewed subset, never a promise to price unknown models, accounts, or future billing features. */
 export const REVIEWED_PRICING_CATALOG: PricingCatalog = {
   id: "agentium-reviewed",
-  version: "2026-10-24.1",
+  version: "2026-12-05.1",
   validUntil: "2026-11-08T00:00:00.000Z",
   rules,
 };

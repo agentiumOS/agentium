@@ -360,6 +360,7 @@ export type {
   ModelBillingContext,
   ModelConfig,
   ModelResponse,
+  ProviderOptions,
   ReasoningConfig,
   ResponsesReplayEnvelope,
   StreamChunk,
@@ -378,6 +379,7 @@ export {
   projectTokenUsage,
   providerTokenUsage,
 } from "./models/usage-normalizers.js";
+export { type ModelDefaults, withDefaults } from "./models/with-defaults.js";
 export type { CohereRerankerConfig } from "./rerank/providers/cohere.js";
 export { CohereReranker } from "./rerank/providers/cohere.js";
 export type { CrossEncoderRerankerConfig } from "./rerank/providers/cross-encoder-reranker.js";

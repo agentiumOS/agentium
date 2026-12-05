@@ -56,6 +56,23 @@ describe("reviewed current first-party tariffs", () => {
   ])("matches exact %s %s %s %s", (provider, model, api, meter, amount) => {
     expect(rate(provider, model, api, meter)).toHaveProperty("rule.rate.amount", amount);
   });
+  it("prices GPT-6.1 Terra from the day it was read, once the catalog is in date", () => {
+    const extended = { ...REVIEWED_PRICING_CATALOG, validUntil: "2027-01-01T00:00:00.000Z" };
+    const occurredAt = "2026-12-06T00:00:00.000Z";
+    const terra = (meter: string, extra: Partial<BillingContext> = {}, catalog: PricingCatalog = extended) =>
+      rate("openai", "gpt-6.1-terra", "responses", meter, { occurredAt, ...extra }, {}, catalog);
+    expect(terra("token.input")).toHaveProperty("rule.rate.amount", "1");
+    expect(terra("token.cache_read")).toHaveProperty("rule.rate.amount", "0.05");
+    expect(terra("token.cache_write")).toHaveProperty("rule.rate.amount", "1.25");
+    expect(terra("token.output")).toHaveProperty("rule.rate.amount", "5");
+    expect(terra("token.output", { inputTokens: 300_000 })).toHaveProperty("rule.rate.amount", "7.5");
+    expect(terra("token.input", { actualServiceTier: "priority" })).toHaveProperty("rule.rate.amount", "2");
+    expect(terra("token.input", { actualServiceTier: "flex" })).toHaveProperty("rule.rate.amount", "0.5");
+    expect(terra("token.input")).toHaveProperty("rule.sourceUrl", "https://developers.openai.com/api/docs/pricing");
+    // Not backdated, and not priced by the catalog as shipped, which went out of date on 2026-11-08.
+    expect(terra("token.input", { occurredAt: current })).toEqual({ reason: "historical_rate_unknown" });
+    expect(terra("token.input", {}, REVIEWED_PRICING_CATALOG)).toEqual({ reason: "stale_catalog" });
+  });
   it("applies verified Fast, regional, and context factors once", () => {
     expect(
       rate("openai", "gpt-6-luna", "responses", "token.cache_write", {

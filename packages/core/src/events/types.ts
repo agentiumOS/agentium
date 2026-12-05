@@ -117,6 +117,8 @@ export type AgentEventMap = {
   "browser.action": { action: unknown };
   "browser.step": { index: number; action: unknown; pageUrl: string; screenshot: Buffer };
   "browser.done": { result: string; success: boolean; steps: unknown[] };
+  /** A `checkpoint` action saved a value. Vault values are masked. */
+  "browser.checkpoint": { name: string; value: unknown; step: number };
   "browser.error": { error: Error };
   "browser.captcha": { kind: string };
   "browser.captcha_solved": { kind: string };
