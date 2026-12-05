@@ -113,8 +113,20 @@ jobs:
       - name: Build packages
         run: npm run build
 
-      - name: Install Chromium for the browser tests
-        run: npx playwright install --with-deps chromium
+      # Playwright only installs Chromium on the Ubuntu releases it knows. On a
+      # newer runner image the tests use the Google Chrome the image ships.
+      - name: Find a browser for the browser tests
+        run: |
+          os="$(. /etc/os-release && echo "$PRETTY_NAME")"
+          if npx playwright install --with-deps chromium; then
+            echo "Browser tests use Playwright's Chromium on $os."
+          elif command -v google-chrome >/dev/null; then
+            echo "AGENTIUM_BROWSER_CHANNEL=chrome" >> "$GITHUB_ENV"
+            echo "::notice::Playwright could not install Chromium on $os. Browser tests use $(google-chrome --version)."
+          else
+            echo "::error::No browser for the browser tests on $os: Playwright could not install Chromium and google-chrome is not installed."
+            exit 1
+          fi
 
       - name: Verify types, lint, release metadata and tests concurrently
         run: node scripts/ci-checks.mjs

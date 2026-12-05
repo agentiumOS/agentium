@@ -17,7 +17,7 @@ Every option below is off until you set it. A `BrowserAgent` that sets none of t
 - **`result.costs` on `BrowserRunOutput`**, the same snapshot as core `RunOutput.costs`, when a `costTracker` is set or the caller has accounting on. The agent logs one warning when calls in a run could not be priced.
 - **`logger`** sends every `BrowserAgent` log line to your own logger, prefixed `[BrowserAgent:<name>]`. **`logDoneResult`** shortens or drops the final answer in logs; with `structuredOutput` the answer is not logged unless you set it to `true`.
 - **GPT-6.1 Terra prices** in the reviewed catalog (global region; standard, priority and flex tiers; long-context band), read from OpenAI's pricing page on 2026-12-05. Catalog version `2026-12-05.1`.
-- Browser tests that run a real Chromium against a local site. CI installs Chromium and requires them.
+- Browser tests that run a real Chromium against a local site. CI requires them, and runs them in the runner's Google Chrome when Playwright has no Chromium build for the runner image.
 
 ### Changed
 - **Tabs the site opens are now registered.** A tab opened by a link, script or popup gets a tab ID and appears in the planner's **Open tabs** list, where before only tabs the agent opened did. The agent stays on its current tab unless `followNewTabs` is on.

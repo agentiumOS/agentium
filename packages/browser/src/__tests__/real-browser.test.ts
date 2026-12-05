@@ -12,9 +12,13 @@ import type { BrowserAgentConfig } from "../types.js";
 // Tabs, `setup` and hooks against a real Chromium and a local site: the
 // parts a browser double cannot vouch for. Skipped when Chromium is not
 // installed, unless AGENTIUM_BROWSER_TESTS=1 (set in CI) makes it required.
+// AGENTIUM_BROWSER_CHANNEL=chrome runs them in the installed Google Chrome,
+// for machines where Playwright has no Chromium build.
 
 const required = process.env.AGENTIUM_BROWSER_TESTS === "1";
+const browserChannel = process.env.AGENTIUM_BROWSER_CHANNEL === "chrome" ? ("chrome" as const) : undefined;
 const installed = (() => {
+  if (browserChannel) return true;
   try {
     return existsSync(chromium.executablePath());
   } catch {
@@ -73,6 +77,7 @@ function scripted(script: unknown[], overrides: Partial<BrowserAgentConfig<any>>
     useVision: false,
     waitAfterAction: 0,
     directlyOpenUrl: false,
+    browserChannel,
     ...overrides,
   });
   return { agent, shown: (call: number) => JSON.stringify(generate.mock.calls[call]?.[0] ?? null) };
@@ -83,7 +88,7 @@ describe.skipIf(!installed && !required)("real Chromium", { timeout: 60_000 }, (
     it("registers tabs the site opens, and keeps its own new tabs out of the opened list", async () => {
       const provider = new BrowserProvider();
       try {
-        await provider.launch();
+        await provider.launch({ browserChannel });
         await provider.navigate(`${origin}/`);
         await provider.activePage.click("#blank");
         await until(() => provider.listTabs().length === 2);
@@ -110,7 +115,7 @@ describe.skipIf(!installed && !required)("real Chromium", { timeout: 60_000 }, (
     it("returns to the tab used before when the active tab closes, by the agent or by the page", async () => {
       const provider = new BrowserProvider();
       try {
-        await provider.launch();
+        await provider.launch({ browserChannel });
         await provider.navigate(`${origin}/`);
         await provider.activePage.click("#blank");
         await provider.activePage.click("#script");
